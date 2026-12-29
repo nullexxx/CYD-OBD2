@@ -4073,9 +4073,9 @@ void setup() {
 void loop() {
   int x, y;
   if (state == ST_HOME) {
-    // VEHICLE and WIFI answer at any time; while the setup AP is serving the form the
-    // screen only shows status, and taps are the phone's job.
-    if (!portalActive && getTap(x, y)) handleTap(x, y);
+    // Taps always answer: VEHICLE is the way out even while the setup AP is up (homeTap
+    // ignores WIFI then, so a half-finished phone setup can't be interrupted by a pocket).
+    if (getTap(x, y)) handleTap(x, y);
     homeLoop();
     delay(1);
     return;

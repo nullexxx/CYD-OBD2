@@ -961,6 +961,20 @@ int main() {
   tap(160, 218);  // WIFI: retry
   check(simWifi.connects.size() >= 1 && simWifi.connects[0] == "HomeWiFi", "WIFI tap retries the saved network");
 
+  // ---- the escape hatch: VEHICLE answers even while the setup AP is up, so a half-finished
+  // phone setup can never trap the CYD; WIFI stays ignored while the AP is up.
+  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
+  portalActive = false; portalRounds = false; portalCand = 0; homeWifiUp = false;
+  simWifi.status = WL_DISCONNECTED; simWifi.apUp = false; simWifi.connects.clear();
+  portalStartAp();
+  check(portalActive && simWifi.apUp, "setup AP is up for the escape-hatch test");
+  simRestarted = false;
+  tap(54, 218);  // VEHICLE
+  check(simRestarted, "VEHICLE answers even while the AP is up (the way out)");
+  simRestarted = false;
+  tap(160, 218);  // WIFI: ignored while the AP serves the form
+  check(!simRestarted && portalActive, "WIFI is ignored while the AP is up");
+
   // ---- the rollback page: a confirmation first, then the other slot and a restart
   handleRollbackPage();
   check(web.body.indexOf("Boot the previous firmware") >= 0, "rollback asks for confirmation first");
