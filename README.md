@@ -37,11 +37,14 @@ sets itself up for the car it is plugged into.
 - **Honda code descriptions** (P1xxx, VTEC, VTC) and a "check this first" tip on common ones.
 - **Two adapters** are remembered, so each car can keep its own. Add the second with NEW ADAPTER; after that the CYD
   finds whichever is in range.
+- **Long replies fetched by hand.** Many ELM327 clones never tell the car to send the rest of a long reply (VIN, more
+  than two codes, transmission fluid temperature). When that happens the firmware does that part of the protocol
+  itself. Works in the simulator; not yet confirmed on a real clone.
 - **No VIN?** Some cars don't report one, and cheap ELM327 clones can drop the long reply it comes in. The CYD then asks
   once which car it is and recognises it from then on by the list of values its engine computer supports. Change the
   answer by tapping Vehicle on the LINK page.
 - **Clone adapter help:** tap VIN on the LINK page to see the adapter's raw replies; tap Battery to correct a wrong
-  voltage against a multimeter (used only if the car does not report its own). CODES warns when the adapter passes on
+  voltage against a multimeter (used only if the car does not report its own; the 2007 Element does). CODES warns when the adapter passes on
   fewer codes than the car says it has.
 - Upstream takes any CAN car without a VIN for a Silverado and sends it
   GM transmission requests.

@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.4"
+#define FW_VERSION "0.5.8-honda.5"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -614,6 +614,7 @@ static int nextPid() {
 
 static void enterInit();
 static void readTransTemp();
+static bool longUsed = false;  // the fluid temperature has to be fetched with longReply()
 static uint32_t nextTransAt = 0;
 
 // One step of the non-blocking query cycle. Call often.
@@ -621,7 +622,7 @@ static void pollStep() {
   if (millis() < pollPauseUntil) return;
   // Between normal queries, every 2 s on the MORE page: transmission temp (blocking).
   if (curPid < 0 && page == PG_MORE && (profile->gmTransTemp || isAuto()) && millis() >= nextTransAt && usableTrans()) {
-    nextTransAt = millis() + 2000;
+    nextTransAt = millis() + (longUsed ? 15000 : 2000);  // done by hand it takes a second or two
     readTransTemp();
     return;
   }
@@ -1237,24 +1238,127 @@ static int payloadBytes(const char *payload, uint8_t *out, int maxOut) {
   return n;
 }
 
+// Sends a command and returns the adapter's reply exactly as it came, one line per '\n' (ELMduino
+// tidies replies up, which hides what a misbehaving adapter really sent). Blocking.
+static String rawQuery(const char *cmd, uint32_t timeoutMs = 4000) {
+  while (SerialBT.available()) SerialBT.read();
+  SerialBT.print(cmd);
+  SerialBT.print('\r');
+  String out;
+  uint32_t t = millis();
+  while (millis() - t < timeoutMs && out.length() < 600) {
+    if (!SerialBT.available()) {
+      delay(1);
+      continue;
+    }
+    char c = SerialBT.read();
+    if (c == '>') break;
+    if (c == '\r' || c == '\n') {
+      if (out.length() && out[out.length() - 1] != '\n') out += '\n';
+    } else if (c >= ' ' && c < 127) {
+      out += c;
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ long replies by hand
+// On CAN, a reply longer than 7 bytes comes in pieces, and the car sends the first one and waits for
+// a "go ahead" (flow control) message. Many ELM327 clones never send it properly: this car's VIN
+// stopped after "5J6". So with the adapter's own formatting switched off, do that part here.
+//   target: 0x10 = engine computer, 0x1D = transmission computer (Honda 29-bit addresses)
+// Returns the number of payload bytes, 0 if it did not work. longTrace keeps what was received.
+static String longTrace;
+static uint8_t longMode = 0;     // 0 = "send everything", 1 = "one piece at a time": what worked last
+
+static bool can29() { return protoText.indexOf("29 bit") >= 0; }
+
+static int longReply(const char *request, uint8_t target, uint8_t *out, int maxOut) {
+  if (!isCan) return 0;
+  char cmd[20];
+  if (can29()) snprintf(cmd, sizeof(cmd), "ATSHDA%02XF1", target);
+  else snprintf(cmd, sizeof(cmd), "ATSH%s", target == 0x10 ? "7E0" : "7E1");
+  rawQuery(cmd);
+  rawQuery("ATCAF0");  // no automatic formatting: we send and see whole CAN messages
+  rawQuery("ATCFC0");
+  String ask = request;
+  snprintf(cmd, sizeof(cmd), "%02X", (unsigned)ask.length() / 2);
+  ask = String(cmd) + ask;
+  while (ask.length() < 16) ask += "0";
+  longTrace = "";
+  int got = 0, total = 0;
+  for (int attempt = 0; attempt < 2; attempt++, longMode ^= 1) {
+    String in = rawQuery(ask.c_str());
+    longTrace += String(attempt ? " // " : "") + (longMode ? "one by one: " : "all at once: ");
+    got = total = 0;
+    int next = 1, idle = 0;
+    while (true) {
+      bool progress = false;
+      for (int st = 0; st < (int)in.length();) {
+        int e = in.indexOf('\n', st);
+        if (e < 0) e = in.length();
+        String line = in.substring(st, e);
+        st = e + 1;
+        longTrace += line + " ";
+        line.replace(" ", "");
+        uint8_t f[8];
+        int n = hexToBytes(line, f, sizeof(f));
+        if (n < 2) continue;
+        if ((f[0] >> 4) == 0 && total == 0) {  // it all fits in one message
+          total = min((int)(f[0] & 0x0F), n - 1);
+          for (int k = 0; k < total && got < maxOut; k++) out[got++] = f[1 + k];
+          progress = true;
+        } else if ((f[0] >> 4) == 1 && total == 0) {
+          total = min(((f[0] & 0x0F) << 8) | f[1], maxOut);
+          for (int k = 2; k < n && got < total; k++) out[got++] = f[k];
+          progress = true;
+        } else if ((f[0] >> 4) == 2 && total && (f[0] & 0x0F) == (next & 0x0F)) {
+          for (int k = 1; k < n && got < total; k++) out[got++] = f[k];
+          next++;
+          progress = true;
+        }
+      }
+      if (total == 0 || got >= total) break;
+      if (progress) idle = 0;
+      else if (++idle > (longMode ? 1 : 0)) break;
+      in = rawQuery(longMode ? "3001000000000000" : "3000000000000000");
+    }
+    if (total && got >= total && out[0] != 0x7F) break;
+    got = 0;
+  }
+  rawQuery("ATCAF1");
+  rawQuery("ATCFC1");
+  rawQuery(can29() ? "ATSHDB33F1" : "ATSH7DF");
+  Serial.printf("Long reply to %s: %d bytes. %s\n", request, got, longTrace.c_str());
+  return got;
+}
+
 // Mode 03 / 07 reply.
 //   J1850 / ISO: 7-byte frames "43 a1 b1 a2 b2 a3 b3", one per 3 codes (and per module), padded with 00 00.
 //   CAN:         "43 <count> a1 b1 ...", one block per module.
-static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
-  uint8_t b[128];
-  int n = payloadBytes(payload, b, sizeof(b));
-  int i = 0;
+// Returns how many of the announced codes were missing from the reply (cut short by the adapter).
+static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
+  int i = 0, missing = 0;
   while (i < n && b[i] == svc) {
     if (isCan) {
       int cnt = i + 1 < n ? b[i + 1] : 0;
       int k = 0;
       for (; k < cnt && i + 3 + k * 2 < n; k++) addDtc(b[i + 2 + k * 2], b[i + 3 + k * 2], pending);
+      missing += cnt - k;
       i += 2 + k * 2;
     } else {
       for (int k = 1; k + 1 < 7 && i + k + 1 < n; k += 2) addDtc(b[i + k], b[i + k + 1], pending);
       i += 7;
     }
   }
+  return missing;
+}
+
+static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
+  uint8_t b[128];
+  if (parseDtcBytes(b, payloadBytes(payload, b, sizeof(b)), svc, pending) == 0) return;
+  int n = longReply(svc == 0x43 ? "03" : "07", 0x10, b, sizeof(b));  // get the rest ourselves
+  parseDtcBytes(b, n, svc, pending);
 }
 
 // GM CAN trucks (6L80 etc.): Mode 22 PID 1940 from the transmission module at CAN id 7E2,
@@ -1283,16 +1387,21 @@ static float gmTransTemp() {  // deg F, or -999
 // (cars that answer on 11-bit CAN, or have it built into the engine computer) of everyone.
 static float hondaAtfTemp() {
   static bool byAddress = true;  // which way worked last
-  bool can29 = protoText.indexOf("29 bit") >= 0;
+  uint8_t b[128];
+  if (longUsed) return parseHondaAtf(b, longReply("222201", 0x1D, b, sizeof(b)));
   for (int k = 0; k < 2; k++, byAddress = !byAddress) {
-    if (byAddress && !can29) continue;
+    if (byAddress && !can29()) continue;
     if (byAddress && elm.sendCommand_Blocking("ATSHDA1DF1") != ELM_SUCCESS) continue;
     int8_t s = elm.sendCommand_Blocking("222201");
-    uint8_t b[128];
     int n = s == ELM_SUCCESS ? payloadBytes(elm.payload, b, sizeof(b)) : 0;
     if (byAddress) elm.sendCommand_Blocking("ATSHDB33F1");  // back to the normal OBD broadcast address
     float f = parseHondaAtf(b, n);
     if (f > -999) return f;
+    if (n >= 3 && b[0] == 0x62) {  // answered, but the adapter cut it short
+      f = parseHondaAtf(b, longReply("222201", 0x1D, b, sizeof(b)));
+      longUsed = f > -999;
+      return f;
+    }
     Serial.printf("ATF temp (%s): state %d, %d bytes\n", byAddress ? "by address" : "broadcast", s, n);
   }
   return -999;
@@ -1319,9 +1428,7 @@ static void readTransTemp() {
 // VIN from a Mode 09 PID 02 reply (see payloadBytes: no line breaks left).
 //   CAN:   "49 02 01" then the 17 ASCII characters
 //   J1850: five frames "49 02 NN d1 d2 d3 d4" back to back (the first one 00 00 00 + 1 character)
-static String parseVin(const char *payload) {
-  uint8_t b[128];
-  int n = payloadBytes(payload, b, sizeof(b));
+static String vinFromBytes(const uint8_t *b, int n) {
   String v;
   for (int i = 0; i < n && v.length() < 17;) {
     if (i + 2 < n && b[i] == 0x49 && b[i + 1] == 0x02) {  // frame header + frame number
@@ -1344,29 +1451,13 @@ static int yearFromVin(char c) {
   return p ? 2010 + (p - L) : 0;
 }
 
-// Sends a command and returns the adapter's reply exactly as it came, one line per '\n' (ELMduino
-// tidies replies up, which hides what a misbehaving adapter really sent). Blocking.
-static String rawQuery(const char *cmd, uint32_t timeoutMs = 4000) {
-  while (SerialBT.available()) SerialBT.read();
-  SerialBT.print(cmd);
-  SerialBT.print('\r');
-  String out;
-  uint32_t t = millis();
-  while (millis() - t < timeoutMs && out.length() < 600) {
-    if (!SerialBT.available()) {
-      delay(1);
-      continue;
-    }
-    char c = SerialBT.read();
-    if (c == '>') break;
-    if (c == '\r' || c == '\n') {
-      if (out.length() && out[out.length() - 1] != '\n') out += '\n';
-    } else if (c >= ' ' && c < 127) {
-      out += c;
-    }
-  }
-  return out;
+static String parseVin(const char *payload) {
+  uint8_t b[128];
+  int n = payloadBytes(payload, b, sizeof(b));
+  return vinFromBytes(b, n);
 }
+
+static String vinStart;  // first three characters, when that is all that came through
 
 // VIN from a raw reply: "014" (length), "0:490201...", "1:...". Lines that are not whole bytes of hex
 // (the length, SEARCHING...) are skipped.
@@ -1390,11 +1481,17 @@ static String vinFromRaw(const String &raw) {
 static void detectVehicle(char protocolChar) {
   vin = "";
   vinYear = 0;
-  for (int i = 0; i < 2 && !vin.length(); i++) vin = vinFromRaw(rawQuery("0902"));
-  if (!vin.length() && protocolChar == '7') {  // ask the engine computer by its own address
-    rawQuery("ATSHDA10F1");
-    vin = vinFromRaw(rawQuery("0902"));
-    rawQuery("ATSHDB33F1");
+  vinStart = "";
+  for (int i = 0; i < 2 && !vin.length(); i++) {
+    String raw = rawQuery("0902");
+    vin = vinFromRaw(raw);
+    if (vin.length() || !isCan) continue;
+    uint8_t b[64];
+    int n = longReply("0902", 0x10, b, sizeof(b));
+    if (n >= 20) vin = vinFromBytes(b, n);
+    // Even a reply cut off after the first piece holds the first three characters: the maker.
+    int at = raw.indexOf("490201");
+    if (at >= 0 && hexToBytes(raw.substring(at + 6, at + 12), b, 3) == 3) vinStart = String((char)b[0]) + (char)b[1] + (char)b[2];
   }
   Serial.printf("VIN '%s'\n", vin.c_str());
   if (vin.length() == 17) {
@@ -1510,6 +1607,11 @@ static void identifyWithoutVin() {
           detectedBy = "choice";
           return;
         }
+  if (vinStart == "5J6") {  // built by Honda in Ohio as an SUV: the Element, not the Accord
+    profile = &PROF_ELEMENT;
+    detectedBy = "VIN start";
+    return;
+  }
   askWhichCar(30000);
 }
 
@@ -2129,16 +2231,23 @@ static void adapterTest() {
   tft.setTextColor(C_ACCENT, C_BG);
   tft.drawString("Adapter test", 4, 2, 2);
   tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString("shows part of the VIN if it works", 110, 6, 1);
-  static const char *const CMDS[] = {"ATI", "AT@1", "ATRV", "ATCFC1", "0142", "0900", "0902", "0904", "ATSHDA10F1", "0902", "ATSHDB33F1"};
+  tft.drawString("takes a few seconds", 110, 6, 1);
+  static const char *const CMDS[] = {"ATI", "ATRV", "ATDPN", "0100", "0120", "0140", "0142", "0902"};
   int y = 20;
-  for (const char *c : CMDS) {
-    if (!isCan && c[2] == 'S') continue;
-    String a = rawQuery(c);
-    a.replace("\n", " | ");
-    String line = String(c) + " > " + (a.length() ? a : String("(nothing)"));
+  const int n = sizeof(CMDS) / sizeof(CMDS[0]);
+  for (int i = 0; i <= n; i++) {
+    String line;
+    if (i < n) {
+      String a = rawQuery(CMDS[i]);
+      a.replace("\n", " | ");
+      line = String(CMDS[i]) + " > " + (a.length() ? a : String("(nothing)"));
+    } else {
+      uint8_t b[64];
+      String v = vinFromBytes(b, longReply("0902", 0x10, b, sizeof(b)));
+      line = "Long reply by hand > " + (v.length() ? "works, VIN ends " + v.substring(13) : "failed: " + longTrace);
+    }
     tft.setTextColor(C_TEXT, C_BG);
-    for (int k = 0; k < 4 && line.length() && y < 222; k++) {  // 52 characters fit on a line
+    for (int k = 0; k < 9 && line.length() && y < 218; k++) {  // 52 characters fit on a line
       tft.drawString(line.substring(0, 52), 4, y, 1);
       line = line.length() > 52 ? String("    ") + line.substring(52) : String("");
       y += 9;
@@ -2389,6 +2498,16 @@ static const char *protocolName(char c) {
   return "Unknown";
 }
 
+// Ask for PID 42 outright: the Element answers it (14.55 V) although it was not taken from its list.
+static bool carReportsVolts() {
+  uint8_t b[16];
+  if (elm.sendCommand_Blocking("0142") != ELM_SUCCESS) return false;
+  int n = payloadBytes(elm.payload, b, sizeof(b));
+  if (n < 4 || b[0] != 0x41 || b[1] != 0x42) return false;
+  float v = (b[2] << 8 | b[3]) / 1000.0f;
+  return v > 6 && v < 18;
+}
+
 static void tryInit() {
   if (!SerialBT.connected()) {
     state = ST_CONNECT;
@@ -2405,6 +2524,11 @@ static void tryInit() {
   }
   elmVersion = askElm("ATI");
   String dpn = askElm("ATDPN");  // e.g. "A2": auto-detected, protocol 2
+  for (int i = 0; i < 3; i++) {  // clones sometimes garble a reply: believe it when two agree
+    String again = askElm("ATDPN");
+    if (again == dpn) break;
+    dpn = again;
+  }
   char pc = dpn.length() ? dpn[dpn.length() - 1] : '?';
   isCan = pc >= '6' && pc <= '9';
   protoText = String(protocolName(pc));
@@ -2415,13 +2539,14 @@ static void tryInit() {
   readSupportedPids();
   identifyWithoutVin();
   detectDiesel();
-  ecuVolts = pidMapKnown && pidSupported(0x42);
+  ecuVolts = carReportsVolts();
   histStartDrive();
   // Check for codes once per connection, so the history builds up without tapping READ.
   showMessage("Talking to the vehicle", "Checking for trouble codes...", profile->name);
   readCodes(false);
   resetPids();
   nextTransAt = 0;
+  longUsed = false;
   lastEcuOk = millis();
   ecuNoAnswer = false;
   timeoutsInRow = 0;

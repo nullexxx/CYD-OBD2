@@ -67,6 +67,13 @@ struct Car {
   std::string vin = "5J6YH18907L000000";  // made-up serial number
   char proto = '6';
   bool longReplies = true;      // false = the common clone fault: only the first frame of a long reply
+  int byHand = 2;               // clone with formatting off: 2 = passes everything on, 1 = one message at a time, 0 = no good
+  bool caf = true;              // automatic formatting on
+  std::string isoLeft; int isoSeq = 0; uint32_t isoUntil = 0;  // rest of a long reply, waiting for flow control
+  bool flaky = false;           // random delays, lost replies and a wrong ATDPN now and then
+  int wrongDpn = 0;
+  bool whole = false;           // internal: hand back the reply unsplit
+  bool hideV = false;           // answers PID 42 but does not list it
   float ecuV = 0;               // PID 42, 0 = not supported
   float adapterV = 14.1f;
   bool maf = true, keyOn = true, engineOn = true, answers0902 = true;
@@ -84,7 +91,7 @@ struct Car {
 
 static std::string hex(std::initializer_list<int> v) { std::string s; char b[4]; for (int x : v) { snprintf(b, 4, "%02X", x & 255); s += b; } return s; }
 static std::string isoTp(const std::string &h) {  // CAN reply as the ELM327 prints it
-  if (h.size() <= 14) return h + "\r";
+  if (h.size() <= 14 || car.whole) return h + "\r";
   char b[8];
   snprintf(b, 8, "%03X\r", (unsigned)h.size() / 2);
   std::string o = b;
@@ -123,7 +130,7 @@ static std::string pid(int p) {
     case 0x30: return hex({car.warmups});
     case 0x31: return hex({car.kmSince >> 8, car.kmSince});
     case 0x33: return hex({101});
-    case 0x40: return hex({car.ecuV ? 0x40 : 0, 0, 0, 0});
+    case 0x40: return hex({car.ecuV && !car.hideV ? 0x40 : 0, 0, 0, 0});
     case 0x42: { int v = car.ecuV * 1000; return car.ecuV ? hex({v >> 8, v}) : ""; }
   }
   return "";
@@ -133,17 +140,52 @@ static std::string codes(int svc, const std::vector<uint16_t> &v) {
   for (uint16_t c : v) h += hex({c >> 8, c});
   return h;
 }
+static std::string elm327(std::string c);
+// Formatting off: c is one whole CAN message. The car's side of ISO-TP, with its 1 s time limit.
+static std::string rawCan(const std::string &c) {
+  auto frame = [](std::string h) { while (h.size() < 16) h += "55"; return h + "\r"; };
+  if (c.size() != 16) return "?\r";
+  int type = c[0] - '0';
+  if (type == 3) {
+    if (car.isoLeft.empty() || millis() > car.isoUntil) return "NO DATA\r";
+    int block = strtol(c.substr(2, 2).c_str(), nullptr, 16);
+    std::string o;
+    for (int k = 0; car.isoLeft.size() && (block == 0 || k < block); k++) {
+      char b[4]; snprintf(b, 4, "2%X", car.isoSeq++ & 15);
+      std::string f = frame(b + car.isoLeft.substr(0, 14));
+      car.isoLeft.erase(0, 14);
+      if (car.byHand == 2 || block == 1 || k == 0) o += f;  // a slow clone misses back-to-back messages
+    }
+    car.isoUntil = millis() + 1000;
+    return car.byHand ? o : "NO DATA\r";
+  }
+  int len = strtol(c.substr(0, 2).c_str(), nullptr, 16);
+  bool keep = car.longReplies;
+  car.caf = true; car.longReplies = true; car.whole = true;
+  std::string r = elm327(c.substr(2, len * 2));
+  car.caf = false; car.longReplies = keep; car.whole = false;
+  while (r.size() && r.back() == '\r') r.pop_back();
+  if (r == "NO DATA") return "NO DATA\r";
+  char b[8];
+  if (r.size() <= 14) { snprintf(b, 8, "%02X", (unsigned)r.size() / 2); return frame(b + r); }
+  snprintf(b, 8, "1%03X", (unsigned)r.size() / 2);
+  car.isoLeft = r.substr(12); car.isoSeq = 1; car.isoUntil = millis() + 1000;
+  return b + r.substr(0, 12) + "\r";
+}
 static std::string elm327(std::string c) {
   if (c == "ATZ" || c == "ATI") return "ELM327 v1.5\r";
   if (c == "ATRV") { char b[12]; snprintf(b, 12, "%.1fV\r", car.engineOn ? car.adapterV : 12.4f); return b; }
+  if (c == "ATDPN" && car.wrongDpn > 0) { car.wrongDpn--; return "A3\r"; }
+  if (c == "ATCAF0" || c == "ATCAF1") { car.caf = c.back() == '1'; return "OK\r"; }
   if (c == "ATDPN") return std::string("A") + car.proto + "\r";
   if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
   if (c.rfind("AT", 0) == 0) return "OK\r";
   car.log.push_back(c);
+  if (!car.caf) return rawCan(c);
   if (!car.keyOn) return "UNABLE TO CONNECT\r";
   int svc = strtol(c.substr(0, 2).c_str(), nullptr, 16);
   if (c == "222201") {  // Honda ATF: 29-bit cars want the transmission computer's own address
-    if (!car.atfC || (car.proto == '7') != (car.header == "DA1DF1")) return "NO DATA\r";
+    if (!car.atfC || (car.proto == '7') != (car.header == "DA1DF1") && car.header != "7E1") return "NO DATA\r";
     std::string h = hex({0x62, 0x22, 0x01});
     for (int k = 0; k < 36; k++) h += hex({k == 26 ? car.atfC + 40 : 0x55});
     return isoTp(h);
@@ -178,6 +220,11 @@ size_t BluetoothSerial::write(uint8_t c) {
   rx.clear();
   for (char k : r) rx.push_back(k);
   readyAt = millis() + 45;  // a typical clone adapter on CAN
+  if (car.flaky) {
+    readyAt += rand() % 250;
+    if (rand() % 40 == 0) rx.clear();                 // lost completely
+    else if (rand() % 40 == 0) rx.resize(rx.size() / 2);  // cut off, no prompt
+  }
   return 1;
 }
 
@@ -353,10 +400,12 @@ int main() {
   car.answers0902 = false; car.log.clear(); boot(); tab(PG_MORE); run(6000);
   check((profile == &PROF_ELEMENT) && detectedBy == "default" && !asked("221940"), "no VIN: still the Element, still no GM requests");
   // ---- a clone that drops all but the first frame of long replies, on both cars
-  car.answers0902 = true; car.longReplies = false; car.proto = '7'; prefs.remove("cars"); car.adapterV = 17.0f; asks = 0;
+  car.answers0902 = true; car.longReplies = false; car.byHand = 0; car.vin = "1HGCP26309A000000"; car.proto = '7'; prefs.remove("cars"); car.adapterV = 17.0f; asks = 0;
   tapWhen = "Another vehicle"; tapX = 100; tapY = CHOICE_BTN[0].y + 10; boot();
-  check(asks == 1 && !vin.length() && profile == &PROF_ELEMENT && detectedBy == "choice", "clone drops the VIN: asks which car, Element picked");
+  check(asks == 1 && !vin.length() && profile == &PROF_ELEMENT && detectedBy == "choice", "clone drops the VIN, starts with 1HG: asks which car");
   boot(); check(asks == 1 && detectedBy == "choice", "next start: remembered, not asked again");
+  car.vin = "5J6YH18907L000000"; prefs.remove("cars"); boot();
+  check(asks == 1 && profile == &PROF_ELEMENT && detectedBy == "VIN start", "only 5J6 comes through: the Element, no question");
   tab(PG_LINK); run(2500); shot("link-no-vin");
   tapAt = millis() + 25000; tapX = 160; tapY = 120; snapWhen = "Take a photo"; tap(160, ROW_VIN.y + 8); tapAt = 0;
   check(snapped && sees("Vehicle"), "adapter test runs and returns to the LINK page");
@@ -373,6 +422,33 @@ int main() {
   check(ecuVolts && fabsf(pids[P_VOLT].value - 14.3f) < 0.05f, "Accord reports voltage itself: used as is, no correction");
   car.ecuV = 0; car.vin = "5J6YH18907L000000"; car.spec = &SPEC_ELEMENT; boot();
   check(asks == 2 && profile == &PROF_ELEMENT, "back in the Element: known again");
+  // ---- the same clone, now fetching long replies by hand (what the photo of 2026-12-29 calls for)
+  car.stored = {0x0420};
+  car.byHand = 2; longMode = 0; boot();
+  check(vin == "5J6YH18907L000000" && detectedBy == "VIN" && vinYear == 2007, "long replies by hand, all at once: full VIN");
+  car.byHand = 1; longMode = 0; boot();
+  check(vin == "5J6YH18907L000000" && longMode == 1, "slow clone: one piece at a time, full VIN");
+  car.stored = {0x0301, 0x0302, 0x0303, 0x0420, 0x0455}; car.pending = {0x0171, 0x0128, 0x2646}; tab(PG_CODES); tap(B3[0].x + 50, 218); run(5000);
+  check(!codesShort && dtcCount == 8, "same clone: all 5 stored and 3 pending codes read (" + std::to_string(dtcCount) + ")");
+  car.pending.clear();
+  tapAt = millis() + 40000; tapX = 160; tapY = 120; snapWhen = "Take a photo"; snapped = false; tab(PG_LINK); tap(160, ROW_VIN.y + 8); tapAt = 0;
+  check(snapped, "adapter test with a working clone");
+  tab(PG_GAUGES); run(4000); check(pids[P_RPM].valid && car.caf && car.header == "DB33F1", "back to normal afterwards");
+  // unlisted voltage
+  car.ecuV = 14.55f; car.hideV = true; car.adapterV = 17.0f; boot(); run(3000);
+  check(ecuVolts && fabsf(pids[P_VOLT].value - 14.55f) < 0.06f, "car answers PID 42 without listing it: 14.55 V, not the adapter's 17.0");
+  car.ecuV = 0; car.hideV = false;
+  // Accord fluid temperature through the clone
+  car.vin = "1HGCP26709A000000"; car.spec = &SPEC_ACCORD_EX; car.atfC = 82; drive(4, 45, 13); boot(); tab(PG_MORE); run(9000);
+  check(profile == &PROF_ACCORD_EX && pids[P_TRANS].valid && fabsf(pids[P_TRANS].value - 179.6f) < 0.2f, "Accord through the clone: VIN and fluid temperature");
+  run(20000); check(pids[P_SPD].valid && pids[P_TRANS].valid, "and the other readings keep going");
+  car.atfC = 0; car.vin = "5J6YH18907L000000"; car.spec = &SPEC_ELEMENT;
+  // wrong protocol once, then an adapter having a bad day for ten minutes
+  car.wrongDpn = 1; boot(); check(isCan && can29(), "ATDPN wrong once: noticed");
+  srand(7); car.flaky = true; int up = 0; drive(3, 38, 11);
+  for (int k = 0; k < 120; k++) { if (k % 12 == 0) tab(k / 12 % 5); run(5000); up += state == ST_RUN; }
+  car.flaky = false; tab(PG_GAUGES); run(20000);
+  check(up > 90 && state == ST_RUN && pids[P_RPM].valid && isHonda(), "flaky adapter for 10 minutes: running " + std::to_string(up * 100 / 120) + "% of it, recovers");
   car.longReplies = true; car.stored = {0x0420}; boot();
   bool moved = true; for (int i = 0; i < histCount; i++) moved &= strcmp(hist[i].veh, "ELEM") != 0;
   check(detectedBy == "VIN" && moved, "better adapter: VIN read, codes saved without it moved over");
