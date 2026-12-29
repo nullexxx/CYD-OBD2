@@ -26,18 +26,27 @@ sets itself up for the car it is plugged into.
 
 - **Gear display**, worked out from RPM and speed with Honda's published ratios. "-" means no gear matches: clutch in,
   stopped, or an automatic's torque converter slipping, as when pulling away. On manuals the digit also works as a shift
-  light: amber 500 rpm below the redline, red at it. Other tyre size: change `revsPerMile` in `src/cars.h`.
-- **RPM bar** scaled to the car, red from its redline.
+  light: amber 500 rpm below the redline, red at it — and while the engine is cold (coolant under 140 F) the amber hint
+  comes early at 4000 rpm, as a "rev it gently" reminder. Other tyre size: change `revsPerMile` in `src/cars.h`.
+- **RPM bar** scaled to the car, red from its redline (amber early when cold, as above).
+- **Alerts:** a blinking red bar along the bottom of the screen when the coolant reaches 230 F, or when the car reports
+  under 11.8 V for 15 s with the engine running (charging system?). The GAUGES tiles colour themselves too — coolant red
+  at 230+, battery red under 11.8 — so the bar only says "something is up". Hondas drop charging voltage on purpose at
+  light load, hence the low, sustained threshold.
 - **MORE:** current and trip MPG, estimated from the airflow sensor (or manifold pressure if there is none). To
   calibrate at the pump: RESET TRIP at one fill-up, drive as usual, then tap the MPG trip tile at the next fill-up and
-  enter the MPG you got. The correction is saved and applied to both tiles.
+  enter the MPG you got. The correction is saved and applied to both tiles. Hondas also get a **range estimate** (fuel
+  level × trip MPG, rounded to 10 mi) under the fuel tile.
+- **Codes that set mid-drive:** the monitor status (check-engine light + stored-code count) is re-checked about once a
+  minute while driving; the CODES tab tints red when the light comes on or a new code appears, without a re-read.
 - **Transmission fluid temperature** on the Accord (experimental: Honda Mode 22 PID 2201, worked out by owners of other
   Hondas of that age). Read-only.
 - **READY tab:** emissions readiness monitors, plus miles and warm-ups since the codes were cleared. The verdict
   follows the federal rule for 2001 and newer cars (at most one monitor not ready); your state may be stricter.
 - **Honda code descriptions** (P1xxx, VTEC, VTC) and a "check this first" tip on common ones.
 - **Two adapters** are remembered, so each car can keep its own. Add the second with NEW ADAPTER; after that the CYD
-  finds whichever is in range.
+  finds whichever is in range. (NEW ADAPTER right after a working connection restarts the CYD first: the Bluetooth
+  library refuses to scan while it still holds the connected adapter's address.)
 - **Long replies fetched by hand.** Many ELM327 clones never tell the car to send the rest of a long reply (VIN, more
   than two codes, transmission fluid temperature). When that happens the firmware does that part of the protocol
   itself. Works in the simulator; not yet confirmed on a real clone.

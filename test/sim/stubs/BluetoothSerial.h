@@ -48,8 +48,11 @@ struct BluetoothSerial : Stream {
   esp_err_t register_callback(esp_spp_cb_t cb) { sppCb = cb; return 0; }
   void onAuthComplete(std::function<void(bool)> cb) { authCb = cb; }
   void fireSpp(esp_spp_cb_event_t e, esp_spp_cb_param_t *p) { if (sppCb) sppCb(e, p); }
+  bool addrSet = false;  // the library's internal flag: discover() refuses while it is set
   bool connect(uint8_t *m, int channel = 0, esp_spp_sec_t sec = ESP_SPP_SEC_SECURED) {
     tries += std::to_string(m[5]) + "/" + pin + "/" + std::to_string(sec) + "/" + std::to_string(channel) + " ";
+    addrSet = true;  // the real connect(mac) marks the address before trying
+    auto fail = [this]() { addrSet = false; up = false; return false; };  // only a failure frees it again
     bool secured = sec != ESP_SPP_SEC_NONE;
     esp_spp_cb_param_t p{};
     if ((channel == 1 && failCh1) || (channel == 0 && failOpen)) {  // page or SDP gets no answer
@@ -57,28 +60,28 @@ struct BluetoothSerial : Stream {
         p.disc_comp.status = ESP_SPP_FAILURE;
         fireSpp(ESP_SPP_DISCOVERY_COMP_EVT, &p);
       }
-      return up = false;
+      return fail();
     }
     if (closeNoOpen) {  // the adapter refuses the link outright
       fireSpp(ESP_SPP_CLOSE_EVT, &p);
-      return up = false;
+      return fail();
     }
     if (secured && ((secMode == 1) || (pinOk.length() && pinOk != pin))) {  // pairing refused
       if (authCb) authCb(false);
-      return up = false;
+      return fail();
     }
     bool secOk = secMode == 0 || (secMode == 1 ? !secured : secured);
-    if (!secOk || (reachable >= 0 && reachable != m[5])) return up = false;
+    if (!secOk || (reachable >= 0 && reachable != m[5])) return fail();
     up = true;
     if (dropOnce) { dropOnce = false; dropPending = true; }
     return true;
   }
-  void disconnect() { up = false; dropPending = false; }
+  void disconnect() { up = false; dropPending = false; }  // does NOT free the address, like the real one
   bool connected() {
     if (dropPending) { dropPending = false; up = false; }
     return up;
   }
-  BTScanResults *discover(int) { static BTScanResults r; return &r; }
+  BTScanResults *discover(int) { static BTScanResults r; return addrSet ? nullptr : &r; }
   void discoverClear() {}
   int available() override { return millis() >= readyAt ? rx.size() : 0; }
   int read() override { if (!available()) return -1; char c = rx.front(); rx.pop_front(); return c; }

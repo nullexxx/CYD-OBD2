@@ -113,5 +113,6 @@ struct SerialPort : Stream {
   void printf(const char *f, ...) { if (g_quiet) return; va_list a; va_start(a, f); vprintf(f, a); va_end(a); }
 };
 extern SerialPort Serial;
-struct EspClass { void restart() { ::printf("(restart)\n"); exit(0); } };
+void simDoRestart();  // defined in sim.cpp: records the restart and resets the BT stub, like hardware
+struct EspClass { void restart() { simDoRestart(); } };
 extern EspClass ESP;

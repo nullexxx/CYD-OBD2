@@ -62,6 +62,10 @@ WiFiClass WiFi;
 MDNSClass MDNS;
 ElegantOTAClass ElegantOTA;
 
+// ESP.restart(): record it and reset the BT stub, like a fresh Bluetooth stack on hardware.
+static bool simRestarted = false;
+void simDoRestart() { simRestarted = true; SerialBT.addrSet = false; }
+
 // ------------------------------------------------------------------ the simulated car
 struct Car {
   std::string vin = "5J6YH18907L000000";  // made-up serial number
@@ -71,6 +75,7 @@ struct Car {
   bool caf = true;              // automatic formatting on
   std::string isoLeft; int isoSeq = 0; uint32_t isoUntil = 0;  // rest of a long reply, waiting for flow control
   bool flaky = false;           // random delays, lost replies and a wrong ATDPN now and then
+  bool silent = false;          // the link comes up but the adapter never answers anything
   int wrongDpn = 0;
   bool whole = false;           // internal: hand back the reply unsplit
   bool hideV = false;           // answers PID 42 but does not list it
@@ -229,6 +234,7 @@ static std::string elm327(std::string c) {
 size_t BluetoothSerial::write(uint8_t c) {
   if (c != '\r') { if (c != '\n' && c != ' ') cmd += toupper(c); return 1; }
   if (cmd.empty()) return 1;
+  if (car.silent) { cmd.clear(); return 1; }  // link up, adapter deaf: no reply at all
   std::string r = elm327(cmd) + "\r>";
   cmd.clear();
   rx.clear();
@@ -316,6 +322,8 @@ static void drive(int gear, float mph, float gps) {
 }
 static void boot() {
   SerialBT.up = false;
+  SerialBT.addrSet = false;  // a power cycle is a fresh Bluetooth stack
+  sppAddrSet = false;
   driveCountedFor = "";
   page = PG_GAUGES;
   setup();
@@ -556,10 +564,10 @@ int main() {
   SerialBT.secMode = 2; SerialBT.pinOk = "0000"; SerialBT.tries = ""; boot();
   check(state == ST_RUN && attempts() == 4 && SerialBT.tries == "3/1234/0/0 3/0000/0/1 3/1234/54/0 3/0000/54/0 ",
         "a secured link offers both PINs: 1234 refused, connects on 0000 (" + SerialBT.tries + ")");
-  // a link the adapter closes without opening is a refusal, not "no answer"
+  // a link the adapter closes without opening: refused or out of range - "no link" either way
   SerialBT.secMode = 0; SerialBT.pinOk = ""; SerialBT.closeNoOpen = true; SerialBT.tries = ""; boot();
-  check(state == ST_HOME && attempts() == 12 && connTrace[0].indexOf("refused") >= 0,
-        "a link closed without opening is reported as refused (" + SerialBT.tries + ")");
+  check(state == ST_HOME && attempts() == 12 && connTrace[0].indexOf("no link") >= 0,
+        "a link closed without opening is reported as no link (" + SerialBT.tries + ")");
   SerialBT.closeNoOpen = false;
   // a link that opens and is then dropped counts as a failed step and climbs the ladder
   // (clear adapter 3's saved step explicitly: the slot may have swapped since)
@@ -595,6 +603,55 @@ int main() {
   check(!pids[P_RPM].valid, "key off on a saved pin: no false connection");
   car.keyOn = true; drive(3, 38, 11); run(25000);
   check(state == ST_RUN && pids[P_RPM].valid, "key back on: connects again");
+
+  // ---- alerts (honda.10): overheating and a charging system that is not charging
+  car.coolC = 115; car.ecuV = 0; car.stored.clear(); car.pending.clear();
+  drive(3, 38, 11); boot();
+  check(alertState == 1, "coolant over 230 F: overheat alert up");
+  car.coolC = 88; run(4000);
+  check(alertState == 0, "coolant back to normal: overheat alert clears");
+  car.ecuV = 11.5f; drive(3, 60, 20); boot();
+  check(alertState == 2, "the car reports 11.5 V with the engine running: charging alert up");
+  car.ecuV = 14.4f; run(4000);
+  check(alertState == 0, "voltage back to 14.4 V: charging alert clears");
+  car.ecuV = 0;
+
+  // range estimate on the MORE page: fuel level x trip MPG
+  drive(3, 45, 14); run(25000); tab(PG_MORE); run(6000);
+  bool rangeVal = false;
+  for (auto &t : tft.texts) if (t.find('~') != t.npos && t.find(" mi") != t.npos) rangeVal = true;
+  check(sees("Range (est)") && rangeVal, "MORE page: range estimate from fuel level x trip MPG");
+
+  // a code that sets mid-drive: the monitor poll notices without a re-read
+  car.stored.push_back(0x0420); run(70000);
+  check(codeAlert == 2, "a code setting mid-drive tints the CODES tab (MIL + count)");
+  car.stored.clear();
+
+  // ---- a scan after a working connection: the library holds the address until a failed
+  // connect or a restart, so NEW ADAPTER restarts with a flag instead of scanning empty
+  simRestarted = false;
+  enterPick();
+  check(simRestarted && prefs.getBool("rescan", false) && !SerialBT.addrSet,
+        "NEW ADAPTER after a working connection restarts instead of scanning empty");
+  SerialBT.tries = "";
+  boot();
+  check(state == ST_PICK && SerialBT.tries == "" && !prefs.getBool("rescan", false),
+        "after the restart: the scan runs and the old adapter is not reconnected");
+
+  // ---- a silent adapter: the link comes up but nothing answers ELM commands. Each step
+  // must be abandoned after a few tries and the ladder must climb, not sit on the channel.
+  car.silent = true; SerialBT.reachable = -1; prefs.remove("proto");
+  char cmk2[15];
+  snprintf(cmk2, sizeof(cmk2), "cm%02X%02X%02X%02X%02X%02X", adapterMac[0], adapterMac[1], adapterMac[2],
+           adapterMac[3], adapterMac[4], adapterMac[5]);
+  prefs.putUChar(cmk2, 255);
+  SerialBT.tries = "";
+  boot();
+  uint32_t silentWait = millis();
+  while (connTrace[0].indexOf("no ELM answer") < 0 && millis() - silentWait < 400000) loop();
+  check(connTrace[0].indexOf("no ELM answer") >= 0 && connStep >= 1,
+        "a silent adapter: the step is abandoned after 3 tries and the ladder climbs");
+  car.silent = false;
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));
   ::printf("\n%d passed, %d failed\n", passed, failed);

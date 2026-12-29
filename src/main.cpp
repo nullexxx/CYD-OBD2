@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.9"
+#define FW_VERSION "0.5.8-honda.10"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -117,7 +117,8 @@ static HondaKind hondaKind() { return !isHonda() ? NOT_HONDA : profile->banks > 
 static String vin;          // empty if the vehicle did not report one
 static int vinYear = 0;
 static String detectedBy;   // "VIN" or "protocol"
-static int codeAlert = 0;   // last code read: 0 none, 1 pending only, 2 stored codes
+static int codeAlert = 0;   // last code read: 0 none, 1 codes listed, 2 stored codes / MIL
+static uint8_t lastCodeCount = 0;  // stored-code count the CODES tab was last drawn with
 
 static uint8_t adapterMac[6];
 static bool haveAdapter = false;
@@ -446,6 +447,7 @@ enum PidId {
   P_RPM, P_SPD, P_ECT, P_IAT, P_VOLT, P_LOAD, P_TPS, P_STFT, P_LTFT,             // GAUGES page
   P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_TRANS,                     // MORE page
   P_BARO,                                                                         // diesels: for boost
+  P_MON,                                                                          // monitor status: MIL + stored code count
   P_COUNT
 };
 
@@ -485,11 +487,20 @@ static float rdMaf() { return elm.mafRate(); }
 static float rdMap() { return (float)elm.manifoldPressure(); }
 static float rdFuel() { return elm.fuelLevel(); }
 static float rdBaro() { return (float)elm.absBaroPressure(); }
+static int payloadBytes(const char *payload, uint8_t *out, int maxOut);  // defined below, with the other reply parsing
+// Monitor status, for the CODES tab to notice a light or new codes mid-drive:
+// value = MIL ? 1000 + stored codes : stored codes.
+static float rdMon() {
+  uint8_t b[8];
+  if (elm.sendCommand_Blocking("0101") != ELM_SUCCESS) return -1;
+  if (payloadBytes(elm.payload, b, sizeof(b)) < 3 || b[0] != 0x41 || b[1] != 0x01) return -1;
+  return (b[2] & 0x80) ? 1000 + (b[2] & 0x7F) : (float)(b[2] & 0x7F);
+}
 
 // Mode 01 PID number of each value (0 = not a Mode 01 PID: battery volts come from the
-// adapter, trans temp is GM Mode 22).
+// adapter, trans temp is GM Mode 22, monitor status is PID 01).
 static const uint8_t PID_CODE[P_COUNT] = {0x0C, 0x0D, 0x05, 0x0F, 0, 0x04, 0x11, 0x06, 0x07,
-                                          0x08, 0x09, 0x0E, 0x10, 0x0B, 0x2F, 0, 0x33};
+                                          0x08, 0x09, 0x0E, 0x10, 0x0B, 0x2F, 0, 0x33, 0x01};
 
 // Which Mode 01 PIDs the engine computer says it supports (PIDs 00 / 20 / 40 bitmaps).
 // Some computers answer an unsupported PID with zeros instead of NO DATA (a 2001 Ford
@@ -517,7 +528,7 @@ static Pid pids[P_COUNT] = {
   {rdRpm, nullptr},    {rdSpd, kphToMph},   {rdEct, cToF},       {rdIat, cToF},     {rdVolt, nullptr},
   {rdLoad, nullptr},   {rdTps, nullptr},    {rdStft, nullptr},   {rdLtft, nullptr},
   {rdStft2, nullptr},  {rdLtft2, nullptr},  {rdTiming, nullptr}, {rdMaf, nullptr},  {rdMap, nullptr},
-  {rdFuel, nullptr},   {nullptr, nullptr},  {rdBaro, nullptr},
+  {rdFuel, nullptr},   {nullptr, nullptr},  {rdBaro, nullptr},   {rdMon, nullptr},
 };
 static const PidId COLD[] = {P_ECT, P_VOLT, P_IAT, P_LOAD, P_TPS, P_STFT, P_LTFT, P_MAP, P_BARO, P_MAF};
 static const int N_COLD = sizeof(COLD) / sizeof(COLD[0]);
@@ -554,6 +565,7 @@ static bool usable(int i) {
   if ((i == P_STFT2 || i == P_LTFT2) && profile->banks < 2) return false;
   if (notSupported(i)) return false;
   if (i == P_BARO && !isDiesel) return false;
+  if (i == P_MON && !pidSupported(0x01)) return false;
   if (p.unsupported && millis() >= p.retryAt) {
     p.unsupported = false;
     p.fails = 0;
@@ -605,12 +617,69 @@ static void tripStep() {
   }
 }
 
+// ------------------------------------------------------------------ gauges page (tiles)
+struct Tile {
+  int x, y;
+  const char *label;
+};
+static const int TILE_W = 100, TILE_H = 52;
+extern const Tile TILES[6];  // defined with the gauges page
+static void drawSimpleTile(const Tile &tile, PidId id, int decimals, uint16_t color);
+
+// ------------------------------------------------------------------ alerts: overheating, charging
+// Coolant at or over 230 F, or car voltage under 11.8 V for 15 s with the engine
+// running: a blinking red bar along the bottom edge of whatever page is showing
+// (the CODES tab tints itself instead, and the page is already the story there).
+// The GAUGES tiles colour themselves (coolant red at 230+, battery red under
+// 11.8), so the bar only has to say "something is up". Hondas drop charging
+// voltage on purpose at light load, so the charging threshold is low and needs
+// sustained bad voltage, not one bad sample.
+static uint32_t nextAlertAt = 0;
+static uint8_t alertState = 0;  // 0 none, 1 overheating, 2 charging, 3 both
+static bool alertBarOn = false;
+static void alertStep() {
+  static uint32_t lowVoltSince = 0;
+  if (millis() < nextAlertAt) return;
+  nextAlertAt = millis() + 1000;
+  bool hot = pids[P_ECT].valid && pids[P_ECT].value >= 230;
+  bool low = ecuVolts && pids[P_VOLT].valid && pids[P_VOLT].value < 11.8f && pids[P_RPM].valid && pids[P_RPM].value > 300;
+  if (low) {
+    if (!lowVoltSince) lowVoltSince = millis();
+    if (millis() - lowVoltSince < 15000) low = false;
+  } else lowVoltSince = 0;
+  alertState = hot ? (low ? 3 : 1) : low ? 2 : 0;
+  alertBarOn = !alertBarOn;  // blink, so it is never mistaken for part of the page
+  tft.fillRect(0, H - 8, W, 8, alertState && alertBarOn && page != PG_CODES ? C_BAD : C_BG);
+}
+
+// Monitor status (PID 01) once a minute while running: a light or a new code that sets
+// mid-drive tints the CODES tab, the same way a code read at connection does.
+static void drawTabs();
+static void drawStatusDot(bool force);
+static uint32_t nextMonAt = 60000;  // first check a minute after power-up
+static uint8_t monMil = 0;
+static void monitorStep(float v) {
+  if (v < 0) return;
+  uint8_t mil = v >= 1000, codes = (uint8_t)fmodf(v, 1000.0f);
+  if (monMil != mil || codes != lastCodeCount) {
+    monMil = mil;
+    lastCodeCount = codes;
+    codeAlert = mil ? 2 : (codes ? 1 : 0);
+    drawTabs();
+    drawStatusDot(true);
+  }
+  nextMonAt = millis() + 60000;
+}
+
 // RPM and speed every other query; the slower values take turns in between.
 // On the MORE page only that page's values (plus battery) are asked for.
 static int nextPid() {
   static uint8_t slot = 0;
   static uint8_t cold = 0;
   static uint8_t more = 0;
+  // Monitor status (MIL + code count) once a minute, on every page: a light or a new code
+  // that sets mid-drive tints the CODES tab.
+  if (millis() >= nextMonAt && usable(P_MON)) return P_MON;
   if (page == PG_MORE) {
     const PidId *list = isHonda() ? MORE_HONDA : MORE_LIST;
     int n = isHonda() ? N_MORE_HONDA : N_MORE;
@@ -675,6 +744,7 @@ static void pollStep() {
     }
     okCount++;
     if (curPid == (haveMaf() ? P_MAF : P_MAP)) tripStep();
+    if (curPid == P_MON) monitorStep(nv);
   } else if (s == ELM_NO_DATA) {
     timeoutsInRow = 0;
     if (curPid == P_VOLT && ecuVolts) {  // listed but not answered: use the adapter's
@@ -746,13 +816,7 @@ static void drawStatusDot(bool force = false) {
   tft.fillCircle(304, TAB_H / 2 - 1, 8, c);
 }
 
-// ------------------------------------------------------------------ gauges page
-struct Tile {
-  int x, y;
-  const char *label;
-};
-static const int TILE_W = 100, TILE_H = 52;
-static const Tile TILES[6] = {
+extern const Tile TILES[6] = {
   {4, 124, "Coolant (F)"}, {110, 124, "Intake air (F)"}, {216, 124, "Battery (V)"},
   {4, 180, "Load (%)"},    {110, 180, "Throttle (%)"},   {216, 180, "Trim S/L (%)"},
 };
@@ -818,8 +882,12 @@ static void drawGear(bool force) {
   float rpm = pids[P_RPM].valid ? pids[P_RPM].value : 0;
   uint16_t col = C_ACCENT;
   if (!profile->spec->automatic) {
+    // Cold engine: the amber hint comes early (the K24 likes to be revved gently until
+    // the coolant is warm), and the red hint stays where it is.
+    bool cold = pids[P_ECT].valid && pids[P_ECT].value < 140;
+    float amberAt = cold ? 4000 : profile->spec->redline - 500;
     if (rpm >= profile->spec->redline) col = C_BAD;
-    else if (rpm >= profile->spec->redline - 500) col = C_WARN;
+    else if (rpm >= amberAt) col = C_WARN;
   }
   if (!force && (!agreed || (g == shown && col == shownCol))) return;
   if (agreed) shown = g;
@@ -835,7 +903,9 @@ static void drawGear(bool force) {
 static void drawRpmBar() {
   const int x = 8, y = 104, w = 304, h = 12;
   const int maxRpm = isHonda() ? profile->spec->rpmMax : isDiesel ? 4000 : 6000;  // diesels redline around 3000-3500
-  const float amber = isHonda() ? profile->spec->redline - 500 : maxRpm * 0.75f;
+  const float amber = isHonda()
+                          ? (pids[P_ECT].valid && pids[P_ECT].value < 140 ? 4000 : profile->spec->redline - 500)
+                          : maxRpm * 0.75f;
   const float red = isHonda() ? profile->spec->redline : maxRpm * 0.87f;
   float v = pids[P_RPM].valid ? pids[P_RPM].value : 0;
   int fill = constrain((int)(v / maxRpm * w), 0, w);
@@ -933,6 +1003,9 @@ static const Tile MORE_TILES[6] = {
 
 // Hondas: the V8 / GM-only tiles make way for fuel economy.
 static const Tile MPG_TILES[2] = {{4, 40, "MPG now"}, {110, 40, "MPG trip"}};
+// Estimated distance to empty, under the fuel-level tile (Hondas with a known tank).
+static const Tile RANGE_TILE = {216, 156, "Range (est)"};
+static float fuelSmooth = -1;
 // Third row on the automatic Accord.
 static const Tile ATF_TILE = {4, 160, "Trans fluid F"}, B2_TILE = {110, 160, "B2 trim (%)"};
 static String mpgShown[2];
@@ -955,6 +1028,7 @@ static void updateMpgTiles() {
 static void drawMoreStatic() {
   tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
   for (int i = 0; i < 6; i++) drawTileFrame(isHonda() && i < 2 ? MPG_TILES[i] : MORE_TILES[i]);
+  if (isHonda()) drawTileFrame(RANGE_TILE);
   mpgShown[0] = mpgShown[1] = "";
   if (isAuto()) drawTileFrame(ATF_TILE);
   if (isAuto() && profile->banks > 1) drawTileFrame(B2_TILE);
@@ -967,7 +1041,9 @@ static void drawMoreStatic() {
     // no room for notes under the third row of tiles
   } else if (isHonda()) {
     tft.drawString(String("MPG is estimated from ") + (haveMaf() ? "the airflow sensor." : "manifold pressure."), 8, y + 20, 2);
-    if (mpgFactor == 1.0f) tft.drawString("Tap MPG trip to calibrate at a fill-up.", 8, y + 40, 2);
+    if (mpgFactor == 1.0f && profile->spec->tankGal > 0)
+      tft.drawString("Range: fuel x trip MPG, nearest 10 mi.", 8, y + 40, 2);
+    else if (mpgFactor == 1.0f) tft.drawString("Tap MPG trip to calibrate at a fill-up.", 8, y + 40, 2);
     else drawFit(String("Calibrated x") + String(mpgFactor, 2) + String(". Tap MPG trip to change."), 8, y + 40, 2, W - 16);
   } else if (isDiesel) tft.drawString("Diesel: no fuel trims. Boost is on GAUGES.", 8, y + 20, 2);
   else if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
@@ -1013,6 +1089,12 @@ static void updateMore() {
     float v = pids[P_FUEL].value;
     drawSimpleTile(MORE_TILES[5], P_FUEL, 0, v < 10 ? C_BAD : v < 20 ? C_WARN : C_TEXT);
     pids[P_FUEL].dirty = false;
+    fuelSmooth = fuelSmooth < 0 ? v : fuelSmooth + (v - fuelSmooth) * 0.05f;  // the gauge jumps around
+    if (isHonda() && profile->spec->tankGal > 0 && trip.ready()) {
+      float range = fuelSmooth / 100.0f * profile->spec->tankGal * fminf(trip.mpg() * mpgFactor, 99.0f);
+      drawTileValue(RANGE_TILE, range < 5 ? String("E") : String("~") + String((int)(range / 10) * 10) + " mi",
+                    range < 40 ? C_WARN : C_TEXT);
+    }
   }
 }
 
@@ -1815,6 +1897,7 @@ static void readCodes(bool show = true) {
     bool gone = pendingReadOk && histMarkGone();
     if (dtcCount || gone) histSave();
     codeAlert = anyStored ? 2 : (dtcCount ? 1 : 0);
+    lastCodeCount = (uint8_t)nStored;
   }
   codesRead = true;
   if (show) {
@@ -2438,6 +2521,9 @@ static void drawPage() {
 }
 
 // ------------------------------------------------------------------ connecting ladder
+static const Btn BTN_RETRY = {4, 200, 100, 36};
+static const Btn BTN_PICK = {110, 200, 100, 36};
+static const Btn BTN_HOME = {216, 200, 100, 36};
 // Ways to open the RFCOMM link: {channel, security, PIN}. The library's default
 // connect() forces encryption and authentication (ESP_SPP_SEC_ENCRYPT|ESP_SPP_SEC_
 // AUTHENTICATE), which older adapters can refuse; and channel 0 looks the serial
@@ -2473,17 +2559,23 @@ static uint32_t nextAttempt = 0;     // when the loop may try the next connectio
 
 // What the last attempt saw, from the SPP events (set on the BT task, read after).
 static volatile uint8_t sppSeen;
-#define SPP_REFUSED 1  // pairing/authentication failed, or the link closed without opening
+// Mirrors the library's internal flag: a successful connect(mac) leaves the address
+// "set", and discover() refuses to scan until a failed connect clears it (or a restart).
+static bool sppAddrSet = false;
+#define SPP_REFUSED 1  // pairing/authentication failed
 #define SPP_NO_SDP 2   // SDP lookup failed, or no serial service offered
 #define SPP_WAS_UP 4   // the link opened
+#define SPP_NO_LINK 8  // the link closed without opening: refused, or nothing answered
 static void sppWatch(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
   if (event == ESP_SPP_DISCOVERY_COMP_EVT &&
       (param->disc_comp.status != ESP_SPP_SUCCESS || param->disc_comp.scn_num == 0)) sppSeen |= SPP_NO_SDP;
   else if (event == ESP_SPP_OPEN_EVT) sppSeen |= SPP_WAS_UP;
-  else if (event == ESP_SPP_CLOSE_EVT && !(sppSeen & SPP_WAS_UP)) sppSeen |= SPP_REFUSED;
+  // A close without an open: the adapter refused the link, or nothing was ever there to
+  // answer (a page timeout looks the same from here) - "no link" is the honest label.
+  else if (event == ESP_SPP_CLOSE_EVT && !(sppSeen & SPP_WAS_UP)) sppSeen |= SPP_NO_LINK;
 }
 static void sppAuthWatch(bool ok) {
-  if (!ok) sppSeen |= SPP_REFUSED;
+  if (!ok) sppSeen |= SPP_REFUSED;  // an authentication failure: the adapter refused the pairing
 }
 
 static String adapterModeKey() {
@@ -2583,8 +2675,17 @@ static void useAdapter(const Found &f) {
 }
 
 static void scanAdapters() {
+  // The library refuses discover() while it still holds the address of the last
+  // successful connect (it only lets go after a failed one), so a scan after a
+  // working connection would come up empty: restart with a flag to do it cleanly.
+  if (sppAddrSet) {
+    prefs.putBool("rescan", true);
+    showMessage("Rescanning", "Restarting for a clean Bluetooth scan...", "The adapter list follows in a moment.");
+    delay(1500);
+    ESP.restart();
+    return;  // not reached on hardware
+  }
   showMessage("Scanning for adapters", "Looking for Bluetooth devices (10 s)...", "Key ON so the adapter has power.");
-  if (SerialBT.connected()) SerialBT.disconnect();
   foundCount = 0;
   BTScanResults *r = SerialBT.discover(10240);
   int nObd = 0, obdIdx = -1;
@@ -2616,10 +2717,6 @@ static void enterPick() {
 }
 
 // ------------------------------------------------------------------ connecting
-static const Btn BTN_RETRY = {4, 200, 100, 36};
-static const Btn BTN_PICK = {110, 200, 100, 36};
-static const Btn BTN_HOME = {216, 200, 100, 36};
-
 static void showConnectProblem(const char *title, const String &l1, const String &l2) {
   showMessage(title, l1, l2, C_WARN);
   drawButton(BTN_RETRY, "RETRY", C_ACCENT);
@@ -2679,6 +2776,10 @@ static void tryConnect() {
   int s = connOrder[connStep];
   const ConnStep &st = connSteps[s];
   SerialBT.setPin(st.pin);
+  // Drop any link the previous attempt left up before watching for events: its late CLOSE
+  // would otherwise be read as this step being refused.
+  if (SerialBT.connected()) SerialBT.disconnect();
+  delay(20);
   sppSeen = 0;
   showMessage("Connecting", connAdapterName(), String("Bluetooth... (") + st.label + ")");
   drawButton(BTN_RETRY, "RETRY", C_ACCENT);
@@ -2688,6 +2789,7 @@ static void tryConnect() {
   uint32_t t0 = millis();
   bool ok = SerialBT.connect(adapterMac, st.chan, st.sec);
   delay(20);  // let the last SPP events land before reading the reason
+  sppAddrSet = ok;  // the library keeps the address after a success; only a failure frees it
   float took = (millis() - t0) / 1000.0f;
   if (ok) {
     Serial.println("Bluetooth connected");
@@ -2696,8 +2798,9 @@ static void tryConnect() {
     enterInit();
     return;
   }
-  const char *why = (sppSeen & SPP_REFUSED) ? "refused"
+  const char *why = (sppSeen & SPP_REFUSED) ? "pairing refused"
                     : (sppSeen & SPP_NO_SDP) ? "no SDP reply"
+                    : (sppSeen & SPP_NO_LINK) ? "no link"
                                              : "no answer";
   char buf[48];
   snprintf(buf, sizeof(buf), "%s: %s (%.0f s)", st.label, why, took);
@@ -2745,9 +2848,11 @@ static bool carReportsVolts() {
 }
 
 static void tryInit() {
+  if (elm.payload) { free(elm.payload); elm.payload = nullptr; }  // begin() mallocs it again; no leak per retry
   if (!SerialBT.connected()) {
     if (connPending >= 0) {  // the link came up and the adapter dropped it before answering: that step failed
       connPending = -1;
+      elmSilentFails = 0;
       connModeFailed("link dropped");
       state = ST_CONNECT;
       return;
@@ -3468,7 +3573,11 @@ void setup() {
   connPending = -1;
   elmSilentFails = 0;
 
-  if (haveAdapter) {
+  if (prefs.getBool("rescan", false)) {  // NEW ADAPTER asked for a restart to clear a stale address
+    prefs.remove("rescan");
+    sppAddrSet = false;
+    enterPick();
+  } else if (haveAdapter) {
     state = ST_CONNECT;
     nextAttempt = 0;
   } else {
@@ -3512,6 +3621,7 @@ void loop() {
       }
       pollStep();
       if (state != ST_RUN) break;  // pollStep may have dropped back to init
+      alertStep();
 
       if (millis() - rateWindowStart >= 2000) {
         readingsPerSec = okCount * 1000.0f / (millis() - rateWindowStart);
