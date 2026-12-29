@@ -20,12 +20,12 @@ struct CarSpec {
 };
 static const CarSpec SPEC_ELEMENT =    // SC 5-speed manual, P225/55R18, 15.9 gal tank
     {{3.533f, 2.042f, 1.355f, 1.028f, 0.825f}, 4.765f, 750, 2.354f, 15.9f, 6500, 7000, false};
-static const CarSpec SPEC_ACCORD_LX =  // LX / LX-P sedan 5-speed automatic, P215/60R16, 17.1 gal
-    {{2.652f, 1.517f, 1.037f, 0.738f, 0.566f}, 4.44f, 794, 2.354f, 17.1f, 6800, 7500, true};
-static const CarSpec SPEC_ACCORD_EX =  // EX / EX-L, and 4-cylinder coupes, P225/50R17, 17.1 gal
-    {{2.652f, 1.614f, 1.082f, 0.773f, 0.566f}, 4.44f, 803, 2.354f, 17.1f, 7100, 7500, true};
-static const CarSpec SPEC_ACCORD_V6 =  // P225/50R17 (coupe: P235/45R18, 2% different), 17.1 gal
-    {{2.697f, 1.606f, 1.071f, 0.766f, 0.612f}, 4.31f, 803, 3.471f, 17.1f, 6800, 7500, true};
+static const CarSpec SPEC_ACCORD_LX =  // LX / LX-P sedan 5-speed automatic, P215/60R16, 18.5 gal
+    {{2.652f, 1.517f, 1.037f, 0.738f, 0.566f}, 4.44f, 794, 2.354f, 18.5f, 6800, 7500, true};
+static const CarSpec SPEC_ACCORD_EX =  // EX / EX-L, and 4-cylinder coupes, P225/50R17, 18.5 gal
+    {{2.652f, 1.614f, 1.082f, 0.773f, 0.566f}, 4.44f, 803, 2.354f, 18.5f, 7100, 7500, true};
+static const CarSpec SPEC_ACCORD_V6 =  // P225/50R17 (coupe: P235/45R18, 2% different), 18.5 gal
+    {{2.697f, 1.606f, 1.071f, 0.766f, 0.612f}, 4.31f, 803, 3.471f, 18.5f, 6800, 7500, true};
 
 // Which car a 17-character VIN belongs to (model codes from Honda's filings with NHTSA).
 enum CarId { CAR_OTHER, CAR_ELEMENT, CAR_ACCORD_LX, CAR_ACCORD_EX, CAR_ACCORD_V6 };

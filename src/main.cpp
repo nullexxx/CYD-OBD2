@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.10"
+#define FW_VERSION "0.5.8-honda.11"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -488,13 +488,27 @@ static float rdMap() { return (float)elm.manifoldPressure(); }
 static float rdFuel() { return elm.fuelLevel(); }
 static float rdBaro() { return (float)elm.absBaroPressure(); }
 static int payloadBytes(const char *payload, uint8_t *out, int maxOut);  // defined below, with the other reply parsing
+static int hexToBytes(const String &s, uint8_t *out, int maxOut);        // defined below, with the other reply parsing
 // Monitor status, for the CODES tab to notice a light or new codes mid-drive:
-// value = MIL ? 1000 + stored codes : stored codes.
+// value = MIL ? 1000 + stored codes : stored codes. A car with more than one computer
+// (engine + transmission) answers PID 01 once per computer: combine every reply, the
+// way readSupportedPids() does, or a light on the second computer goes unnoticed.
+// (The ELM327 strips the CRs, so walk the bytes, not lines.)
 static float rdMon() {
-  uint8_t b[8];
   if (elm.sendCommand_Blocking("0101") != ELM_SUCCESS) return -1;
-  if (payloadBytes(elm.payload, b, sizeof(b)) < 3 || b[0] != 0x41 || b[1] != 0x01) return -1;
-  return (b[2] & 0x80) ? 1000 + (b[2] & 0x7F) : (float)(b[2] & 0x7F);
+  uint8_t b[16];
+  int n = payloadBytes(elm.payload, b, sizeof(b));
+  uint8_t mil = 0;
+  int count = 0, lines = 0;
+  for (int i = 0; i + 2 < n;) {
+    if (b[i] == 0x41 && b[i + 1] == 0x01) {
+      mil |= (b[i + 2] & 0x80) ? 1 : 0;
+      count += b[i + 2] & 0x7F;
+      lines++;
+      i += 3;
+    } else i++;
+  }
+  return lines ? (mil ? 1000 + count : (float)count) : -1;
 }
 
 // Mode 01 PID number of each value (0 = not a Mode 01 PID: battery volts come from the
@@ -532,12 +546,13 @@ static Pid pids[P_COUNT] = {
 };
 static const PidId COLD[] = {P_ECT, P_VOLT, P_IAT, P_LOAD, P_TPS, P_STFT, P_LTFT, P_MAP, P_BARO, P_MAF};
 static const int N_COLD = sizeof(COLD) / sizeof(COLD[0]);
-static const PidId MORE_LIST[] = {P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_VOLT};
+static const PidId MORE_LIST[] = {P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_VOLT, P_ECT};
 static const int N_MORE = sizeof(MORE_LIST) / sizeof(MORE_LIST[0]);
 
-// Hondas: speed and airflow come round more often, for the MPG tiles.
-static const PidId MORE_HONDA[] = {P_SPD, P_MAF, P_TIMING, P_RPM, P_SPD, P_MAF, P_MAP, P_VOLT, P_SPD, P_MAF, P_FUEL, P_IAT,
-                                   P_STFT2, P_LTFT2};  // bank 2: V6 only (usable() skips it otherwise)
+// Hondas: speed and airflow come round more often, for the MPG tiles. Coolant comes round
+// too, so the overheat alert keeps working while this page is showing.
+static const PidId MORE_HONDA[] = {P_SPD, P_MAF, P_TIMING, P_RPM, P_SPD, P_MAF, P_MAP, P_VOLT, P_ECT, P_SPD, P_MAF, P_FUEL,
+                                   P_IAT, P_STFT2, P_LTFT2};  // bank 2: V6 only (usable() skips it otherwise)
 static const int N_MORE_HONDA = sizeof(MORE_HONDA) / sizeof(MORE_HONDA[0]);
 
 static int curPid = -1;  // PID query in flight, or -1
@@ -549,6 +564,15 @@ static void invalidateAll() {
   }
 }
 
+// Fuel level for the range estimate: the gauge jumps around, so smooth it — but snap to a
+// big jump (a fill-up or a drain, not gauge noise). Fed on each successful read, not from
+// the drawing code, so a page that never showed the tile cannot seed it with a stale 0.
+static float fuelSmooth = -1;
+static void fuelNote(float v) {
+  if (fuelSmooth < 0 || fabsf(v - fuelSmooth) > 20) fuelSmooth = v;
+  else fuelSmooth += (v - fuelSmooth) * 0.05f;
+}
+
 static void resetPids() {
   for (Pid &p : pids) {
     p.valid = false;
@@ -557,6 +581,7 @@ static void resetPids() {
     p.dirty = true;
   }
   curPid = -1;
+  fuelSmooth = -1;
 }
 
 static bool usable(int i) {
@@ -637,6 +662,8 @@ static void drawSimpleTile(const Tile &tile, PidId id, int decimals, uint16_t co
 static uint32_t nextAlertAt = 0;
 static uint8_t alertState = 0;  // 0 none, 1 overheating, 2 charging, 3 both
 static bool alertBarOn = false;
+static bool alertBarShown = false;  // the strip is on screen right now
+static void drawPage();
 static void alertStep() {
   static uint32_t lowVoltSince = 0;
   if (millis() < nextAlertAt) return;
@@ -648,15 +675,29 @@ static void alertStep() {
     if (millis() - lowVoltSince < 15000) low = false;
   } else lowVoltSince = 0;
   alertState = hot ? (low ? 3 : 1) : low ? 2 : 0;
+  bool want = alertState && page != PG_CODES;  // the CODES tab tints itself instead
+  if (!want) {
+    // Nothing to show: leave the page alone (a fill every second would clip the buttons
+    // along the bottom), and repaint once when an alert goes away so the strip leaves
+    // no trace.
+    if (alertBarShown) {
+      alertBarShown = false;
+      drawPage();
+    }
+    return;
+  }
   alertBarOn = !alertBarOn;  // blink, so it is never mistaken for part of the page
-  tft.fillRect(0, H - 8, W, 8, alertState && alertBarOn && page != PG_CODES ? C_BAD : C_BG);
+  alertBarShown = true;
+  tft.fillRect(0, H - 8, W, 8, alertBarOn ? C_BAD : C_BG);
 }
 
 // Monitor status (PID 01) once a minute while running: a light or a new code that sets
 // mid-drive tints the CODES tab, the same way a code read at connection does.
 static void drawTabs();
 static void drawStatusDot(bool force);
-static uint32_t nextMonAt = 60000;  // first check a minute after power-up
+static uint32_t nextMonAt = 60000;  // first check a minute after power-up; nextPid() sets the
+                                    // next one when the query goes out, so a reply that does
+                                    // not parse cannot turn into a request flood
 static uint8_t monMil = 0;
 static void monitorStep(float v) {
   if (v < 0) return;
@@ -664,11 +705,11 @@ static void monitorStep(float v) {
   if (monMil != mil || codes != lastCodeCount) {
     monMil = mil;
     lastCodeCount = codes;
-    codeAlert = mil ? 2 : (codes ? 1 : 0);
+    codeAlert = (mil || codes) ? 2 : 0;  // same rule as the CODES page read: any light or
+                                         // stored code is red; only pending codes are amber
     drawTabs();
     drawStatusDot(true);
   }
-  nextMonAt = millis() + 60000;
 }
 
 // RPM and speed every other query; the slower values take turns in between.
@@ -678,8 +719,13 @@ static int nextPid() {
   static uint8_t cold = 0;
   static uint8_t more = 0;
   // Monitor status (MIL + code count) once a minute, on every page: a light or a new code
-  // that sets mid-drive tints the CODES tab.
-  if (millis() >= nextMonAt && usable(P_MON)) return P_MON;
+  // that sets mid-drive tints the CODES tab. The next slot is taken when the query goes
+  // out, not when the answer lands: a malformed reply must not turn this into a request
+  // flood that starves the gauges.
+  if (millis() >= nextMonAt && usable(P_MON)) {
+    nextMonAt = millis() + 60000;
+    return P_MON;
+  }
   if (page == PG_MORE) {
     const PidId *list = isHonda() ? MORE_HONDA : MORE_LIST;
     int n = isHonda() ? N_MORE_HONDA : N_MORE;
@@ -744,6 +790,7 @@ static void pollStep() {
     }
     okCount++;
     if (curPid == (haveMaf() ? P_MAF : P_MAP)) tripStep();
+    if (curPid == P_FUEL) fuelNote(nv);  // the range estimate follows the smoothed level
     if (curPid == P_MON) monitorStep(nv);
   } else if (s == ELM_NO_DATA) {
     timeoutsInRow = 0;
@@ -875,13 +922,13 @@ static void drawGear(bool force) {
   int g = pids[P_RPM].valid && pids[P_SPD].valid ? carGear(*profile->spec, pids[P_RPM].value, pids[P_SPD].value) : 0;
   bool agreed = g == candidate;
   candidate = g;
-  // Shift hint (manuals): amber near the redline, red at the rev limiter. The digit takes
-  // the colour with the gear; when no gear matches (a hard pull can step outside the ratio
+  // Shift hint: amber near the redline, red at the rev limiter. The digit takes the
+  // colour with the gear; when no gear matches (a hard pull can step outside the ratio
   // window between samples) the box border takes it instead, so the hint never disappears
-  // mid-acceleration.
+  // mid-acceleration. Automatics get the same hint the RPM bar shows.
   float rpm = pids[P_RPM].valid ? pids[P_RPM].value : 0;
   uint16_t col = C_ACCENT;
-  if (!profile->spec->automatic) {
+  {
     // Cold engine: the amber hint comes early (the K24 likes to be revved gently until
     // the coolant is warm), and the red hint stays where it is.
     bool cold = pids[P_ECT].valid && pids[P_ECT].value < 140;
@@ -1005,7 +1052,6 @@ static const Tile MORE_TILES[6] = {
 static const Tile MPG_TILES[2] = {{4, 40, "MPG now"}, {110, 40, "MPG trip"}};
 // Estimated distance to empty, under the fuel-level tile (Hondas with a known tank).
 static const Tile RANGE_TILE = {216, 156, "Range (est)"};
-static float fuelSmooth = -1;
 // Third row on the automatic Accord.
 static const Tile ATF_TILE = {4, 160, "Trans fluid F"}, B2_TILE = {110, 160, "B2 trim (%)"};
 static String mpgShown[2];
@@ -1040,11 +1086,12 @@ static void drawMoreStatic() {
   if (isAuto()) {
     // no room for notes under the third row of tiles
   } else if (isHonda()) {
-    tft.drawString(String("MPG is estimated from ") + (haveMaf() ? "the airflow sensor." : "manifold pressure."), 8, y + 20, 2);
-    if (mpgFactor == 1.0f && profile->spec->tankGal > 0)
-      tft.drawString("Range: fuel x trip MPG, nearest 10 mi.", 8, y + 40, 2);
-    else if (mpgFactor == 1.0f) tft.drawString("Tap MPG trip to calibrate at a fill-up.", 8, y + 40, 2);
-    else drawFit(String("Calibrated x") + String(mpgFactor, 2) + String(". Tap MPG trip to change."), 8, y + 40, 2, W - 16);
+    // the range tile takes the right-hand column (x 216+), so the notes stay in the
+    // left two columns: keep them inside 204 px
+    tft.drawString(String("MPG: ") + (haveMaf() ? "airflow sensor." : "manifold pressure."), 8, y + 20, 2);
+    if (mpgFactor == 1.0f && profile->spec->tankGal > 0) drawFit("Range: fuel x trip MPG.", 8, y + 40, 2, 204);
+    else if (mpgFactor == 1.0f) drawFit("Tap MPG trip to calibrate.", 8, y + 40, 2, 204);
+    else drawFit(String("Calibrated x") + String(mpgFactor, 2) + String(". Tap MPG trip to change."), 8, y + 40, 2, 204);
   } else if (isDiesel) tft.drawString("Diesel: no fuel trims. Boost is on GAUGES.", 8, y + 20, 2);
   else if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
   if (profile->gmTransTemp) tft.drawString("Trans temp is GM-specific (experimental).", 8, y + 40, 2);
@@ -1089,11 +1136,15 @@ static void updateMore() {
     float v = pids[P_FUEL].value;
     drawSimpleTile(MORE_TILES[5], P_FUEL, 0, v < 10 ? C_BAD : v < 20 ? C_WARN : C_TEXT);
     pids[P_FUEL].dirty = false;
-    fuelSmooth = fuelSmooth < 0 ? v : fuelSmooth + (v - fuelSmooth) * 0.05f;  // the gauge jumps around
+    // The level is smoothed in pollStep(), on each successful read; here it only feeds
+    // the estimate. No reading yet: show "--" rather than a number built on a stale 0.
     if (isHonda() && profile->spec->tankGal > 0 && trip.ready()) {
-      float range = fuelSmooth / 100.0f * profile->spec->tankGal * fminf(trip.mpg() * mpgFactor, 99.0f);
-      drawTileValue(RANGE_TILE, range < 5 ? String("E") : String("~") + String((int)(range / 10) * 10) + " mi",
-                    range < 40 ? C_WARN : C_TEXT);
+      if (!pids[P_FUEL].valid) drawTileValue(RANGE_TILE, "--", C_EDGE);
+      else {
+        float range = fuelSmooth / 100.0f * profile->spec->tankGal * fminf(trip.mpg() * mpgFactor, 99.0f);
+        drawTileValue(RANGE_TILE, range < 5 ? String("E") : String("~") + String((int)(range / 10) * 10) + " mi",
+                      range < 40 ? C_WARN : C_TEXT);
+      }
     }
   }
 }
@@ -1398,6 +1449,35 @@ static uint8_t longMode = 0;     // 0 = "send everything", 1 = "one piece at a t
 
 static bool can29() { return protoText.indexOf("29 bit") >= 0; }
 
+// Which 29-bit physical address the engine answers on (Honda 29-bit addresses: 0E on the
+// Element's captures, 11 on the Accord's; 0x10 is the usual guess and is wrong on both).
+// Learned from a normal broadcast 0100 with the headers on: the adapter prints the id of
+// each reply it passes on, and a 29-bit physical reply (id & 0x7FF != 0x7DF) names the
+// module. Remembered for the session; 0x10 is the fallback.
+static uint8_t engAddr = 0x10;
+static void learnEngAddr() {
+  if (engAddr != 0x10 || !isCan || !can29()) return;
+  // rawQuery, not the ELMduino layer: its payload parser strips the CAN header, and the
+  // header is exactly what we are looking for.
+  rawQuery("ATH1");
+  String r = rawQuery("0100");
+  rawQuery("ATH0");
+  uint8_t b[64];
+  int n = payloadBytes(r.c_str(), b, sizeof(b));
+  for (int i = 0; i + 4 < n; i++) {
+    // ELM327 header bytes: 4-byte physical header ("31 " + id) or 3-byte ("22 " + id + len)
+    if (b[i] == 0x31 || b[i] == 0x22) {
+      uint32_t id = ((uint32_t)b[i + 1] << 24) | ((uint32_t)b[i + 2] << 16) | ((uint32_t)b[i + 3] << 8) | b[i + 4];
+      uint8_t src = (id >> 8) & 0xFF;  // 29-bit physical id 0x18DA<ECU>F1: the ECU is the 3rd byte
+      if (src >= 0x01 && src <= 0x3F) {
+        engAddr = src;
+        Serial.printf("Engine replies on 29-bit address %02X\n", engAddr);
+        break;
+      }
+    }
+  }
+}
+
 static int longReply(const char *request, uint8_t target, uint8_t *out, int maxOut) {
   if (!isCan) return 0;
   char cmd[20];
@@ -1482,7 +1562,7 @@ static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
 static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
   uint8_t b[128];
   if (parseDtcBytes(b, payloadBytes(payload, b, sizeof(b)), svc, pending) == 0) return;
-  int n = longReply(svc == 0x43 ? "03" : "07", 0x10, b, sizeof(b));  // get the rest ourselves
+  int n = longReply(svc == 0x43 ? "03" : "07", engAddr, b, sizeof(b));  // get the rest ourselves
   parseDtcBytes(b, n, svc, pending);
 }
 
@@ -1612,7 +1692,7 @@ static void detectVehicle(char protocolChar) {
     vin = vinFromRaw(raw);
     if (vin.length() || !isCan) continue;
     uint8_t b[64];
-    int n = longReply("0902", 0x10, b, sizeof(b));
+    int n = longReply("0902", engAddr, b, sizeof(b));
     if (n >= 20) vin = vinFromBytes(b, n);
     // Even a reply cut off after the first piece holds the first three characters: the maker.
     int at = raw.indexOf("490201");
@@ -1842,24 +1922,20 @@ static void readCodes(bool show = true) {
   codesNote = "";
   bool pendingReadOk = false;
 
-  // Mode 01 PID 01: check engine light + number of stored codes (per module)
+  // Mode 01 PID 01: check engine light + number of stored codes (per module). The ELM327
+  // strips the CRs, so walk the bytes: a car whose computers each answer once would otherwise
+  // be counted from its first reply only (see rdMon).
   int8_t s = elm.sendCommand_Blocking("0101");
   if (s == ELM_SUCCESS) {
-    String all(elm.payload);
-    int st = 0;
-    while (st <= (int)all.length()) {
-      int e = all.indexOf('\r', st);
-      if (e < 0) e = all.length();
-      String line = all.substring(st, e);
-      st = e + 1;
-      line.trim();
-      uint8_t b[16];
-      int n = hexToBytes(line, b, sizeof(b));
-      if (n >= 3 && b[0] == 0x41 && b[1] == 0x01) {
+    uint8_t b[16];
+    int n = payloadBytes(elm.payload, b, sizeof(b));
+    for (int i = 0; i + 2 < n;) {
+      if (b[i] == 0x41 && b[i + 1] == 0x01) {
         if (milState < 0) milState = 0;
-        if (b[2] & 0x80) milState = 1;
-        milCount += b[2] & 0x7F;
-      }
+        if (b[i + 2] & 0x80) milState = 1;
+        milCount += b[i + 2] & 0x7F;
+        i += 3;
+      } else i++;
     }
   } else if (s == ELM_UNABLE_TO_CONNECT) {
     codesError = true;
@@ -1896,7 +1972,7 @@ static void readCodes(bool show = true) {
     // Only a complete read (stored and pending) can say a saved code has gone away.
     bool gone = pendingReadOk && histMarkGone();
     if (dtcCount || gone) histSave();
-    codeAlert = anyStored ? 2 : (dtcCount ? 1 : 0);
+    codeAlert = (anyStored || milState == 1) ? 2 : (dtcCount ? 1 : 0);  // same rule as monitorStep
     lastCodeCount = (uint8_t)nStored;
   }
   codesRead = true;
@@ -2377,7 +2453,7 @@ static void adapterTest() {
       line = String(CMDS[i]) + " > " + (a.length() ? a : String("(nothing)"));
     } else {
       uint8_t b[64];
-      String v = vinFromBytes(b, longReply("0902", 0x10, b, sizeof(b)));
+      String v = vinFromBytes(b, longReply("0902", engAddr, b, sizeof(b)));
       line = "Long reply by hand > " + (v.length() ? "works, VIN ends " + v.substring(13) : "failed: " + longTrace);
     }
     tft.setTextColor(C_TEXT, C_BG);
@@ -2682,6 +2758,9 @@ static void scanAdapters() {
     prefs.putBool("rescan", true);
     showMessage("Rescanning", "Restarting for a clean Bluetooth scan...", "The adapter list follows in a moment.");
     delay(1500);
+    SerialBT.disconnect();  // let the adapter go first: one that still thinks it is
+                            // connected can stay invisible to the fresh scan
+    delay(200);
     ESP.restart();
     return;  // not reached on hardware
   }
@@ -2927,6 +3006,7 @@ static void tryInit() {
   protoText = String(protocolName(pc));
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
   showMessage("Talking to the vehicle", "Reading the VIN...", protoText);
+  learnEngAddr();  // the engine's 29-bit physical address, before the VIN / long-reply reads
   detectVehicle(pc);
   if (tripCarLoaded != profile->id) {  // first look at this car this power-up: load its saved trip
     if (tripCarLoaded.length()) {      // leaving another car: keep its trip current in NVS

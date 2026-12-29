@@ -69,13 +69,17 @@ void simDoRestart() { simRestarted = true; SerialBT.addrSet = false; }
 // ------------------------------------------------------------------ the simulated car
 struct Car {
   std::string vin = "5J6YH18907L000000";  // made-up serial number
-  char proto = '6';
+  char proto = '7';  // the 2007 Element is a 29-bit CAN car (per the OBDb captures)
   bool longReplies = true;      // false = the common clone fault: only the first frame of a long reply
   int byHand = 2;               // clone with formatting off: 2 = passes everything on, 1 = one message at a time, 0 = no good
   bool caf = true;              // automatic formatting on
   std::string isoLeft; int isoSeq = 0; uint32_t isoUntil = 0;  // rest of a long reply, waiting for flow control
   bool flaky = false;           // random delays, lost replies and a wrong ATDPN now and then
   bool silent = false;          // the link comes up but the adapter never answers anything
+  bool twoModules = false;      // engine and transmission computer each answer PID 01
+  bool badMon = false;          // PID 01 answered with a reply that parses as nothing
+  bool showHeaders = false;     // ATH1 on: replies carry their CAN id (as the real ELM327 does)
+  bool eng10 = false;           // engine replies come from 0x10 (the usual guess) instead of 0x0E
   int wrongDpn = 0;
   bool whole = false;           // internal: hand back the reply unsplit
   bool hideV = false;           // answers PID 42 but does not list it
@@ -188,6 +192,8 @@ static std::string elm327(std::string c) {
   if (c == "ATCAF0" || c == "ATCAF1") { car.caf = c.back() == '1'; return "OK\r"; }
   if (c == "ATDPN") return std::string("A") + (car.pinned ? car.pinned : car.proto) + "\r";
   if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
+  if (c == "ATH1") { car.showHeaders = true; return "OK\r"; }
+  if (c == "ATH0") { car.showHeaders = false; return "OK\r"; }
   if (c.rfind("ATTP", 0) == 0 || c.rfind("ATSP", 0) == 0) {  // pin a protocol, or set auto and search
     if (c == "ATSPA0") car.autoSearches++;
     char p = c.back();
@@ -197,6 +203,7 @@ static std::string elm327(std::string c) {
   if (c == "ATD") { car.pinned = 0; return "OK\r"; }
   if (c.rfind("AT", 0) == 0) return "OK\r";
   car.log.push_back(c);
+  if (c == "0101" && car.badMon) return "4102\r";  // a successful reply that parses as nothing
   if (!car.caf) return rawCan(c);
   if (!car.keyOn) return "UNABLE TO CONNECT\r";
   // Pinned to a protocol this car does not use: an honest adapter hears nothing, and a
@@ -212,6 +219,10 @@ static std::string elm327(std::string c) {
   if (svc != 0x22 && car.header == "DA1DF1") return "NO DATA\r";  // engine data asked of the wrong computer
   if (svc == 0x01) {
     int p = strtol(c.substr(2, 2).c_str(), nullptr, 16);
+    if (p == 0x01 && car.twoModules)  // transmission computer first, then the engine: the
+                                       // engine's light must not be lost behind the first reply
+      return hex({0x41, 0x01, 0x00, 0x07, 0x65, 0x65}) + "\r" +
+             hex({0x41, 0x01, (int)car.stored.size() | (car.stored.empty() ? 0 : 0x80), 0x07, 0x65, 0x65}) + "\r";
     std::string d = pid(p);
     return d.empty() ? "NO DATA\r" : isoTp(hex({0x41, p}) + d);
   }
@@ -229,13 +240,44 @@ static std::string elm327(std::string c) {
     return "44\r";
   }
   if (c == "0902" && car.answers0902) { std::string h = "490201"; for (char k : car.vin) h += hex({k}); return isoTp(h); }
+  if (c == "0100" && car.eng10 && (car.header == "DB33F1" || car.header == "DA10F1"))  // engine at 0x10
+    return isoTp(hex({0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13}));
   return "NO DATA\r";
 }
 size_t BluetoothSerial::write(uint8_t c) {
   if (c != '\r') { if (c != '\n' && c != ' ') cmd += toupper(c); return 1; }
   if (cmd.empty()) return 1;
   if (car.silent) { cmd.clear(); return 1; }  // link up, adapter deaf: no reply at all
-  std::string r = elm327(cmd) + "\r>";
+  std::string r = elm327(cmd);
+  // ATH1: the adapter prints the CAN id of each message it passes on, so the firmware can
+  // learn which physical address the engine answers on (the Element's is 0E, not the
+  // usual 0x10 guess).
+  if (car.showHeaders) {
+    // A real ELM327 with headers on prints the CAN id of every message it passes on. The
+    // engine answers broadcast requests from its own physical address (0E on the Element's
+    // captures, 11 on the Accord's), so with the headers on a broadcast 0100 shows
+    // "31 18DA0EF1" — that is how the firmware learns the address. The sim mirrors that:
+    // DB33F1 -> the engine's address, DA<target>F1 -> that target.
+    std::string id;
+    int tgt = -1;
+    if (car.header == "DB33F1") tgt = car.eng10 ? 0x10 : 0x0E;
+    else if (car.header.size() == 6 && car.header.compare(0, 2, "DA") == 0) tgt = std::stoi(car.header.substr(2, 2), nullptr, 16);
+    if (tgt >= 0 && r.size() > 2) {
+      char h[24];
+      snprintf(h, sizeof(h), "31 18DA%02XF1 ", tgt);
+      id = h;
+    }
+    std::string out;
+    size_t p = 0;
+    while (p < r.size()) {  // chunk the reply the way the adapter prints it (7 bytes per line)
+      size_t n = std::min<size_t>(7, r.size() - p);
+      out += id + r.substr(p, n) + "\r";
+      p += n;
+      id = "";
+    }
+    r = out;
+  }
+  r += "\r>";
   cmd.clear();
   rx.clear();
   for (char k : r) rx.push_back(k);
@@ -616,16 +658,62 @@ int main() {
   check(alertState == 0, "voltage back to 14.4 V: charging alert clears");
   car.ecuV = 0;
 
-  // range estimate on the MORE page: fuel level x trip MPG
-  drive(3, 45, 14); run(25000); tab(PG_MORE); run(6000);
-  bool rangeVal = false;
-  for (auto &t : tft.texts) if (t.find('~') != t.npos && t.find(" mi") != t.npos) rangeVal = true;
-  check(sees("Range (est)") && rangeVal, "MORE page: range estimate from fuel level x trip MPG");
+  // the alert must also work while the MORE page is showing: coolant is re-read there
+  car.coolC = 88; boot();
+  tab(PG_MORE);
+  car.coolC = 115; run(120000);
+  check(alertState == 1, "coolant climbing while parked on the MORE page: the alert still notices");
+  car.coolC = 88; run(60000);
+  check(alertState == 0, "coolant back down on the MORE page: the alert clears");
+  tab(PG_GAUGES);
+
+  // range estimate on the MORE page: fuel level x trip MPG, and a fill-up snaps the level
+  drive(0, 0, 0); run(3000);  // stopped: the trip stops accumulating, so the estimate is stable
+  tab(PG_MORE); run(8000);
+  check(fuelSmooth > 50 && fuelSmooth < 70, "range: the smoothed level snaps to the reading (62%), not a stale 0");
+  bool rangeOk = false;
+  if (trip.ready()) {
+    float wantRange = fuelSmooth / 100.0f * profile->spec->tankGal * fminf(trip.mpg() * mpgFactor, 99.0f);
+    String want = wantRange < 5 ? String("E") : String("~") + String((int)(wantRange / 10) * 10) + " mi";
+    for (auto &t : tft.texts) if (t == want.c_str()) rangeOk = true;
+  }
+  check(sees("Range (est)") && rangeOk, "MORE page: the range tile shows fuel level x trip MPG");
+  car.fuel = 95; run(8000);
+  check(fuelSmooth > 90, "range: a fill-up snaps the smoothed level instead of crawling");
+  car.fuel = 62;
 
   // a code that sets mid-drive: the monitor poll notices without a re-read
   car.stored.push_back(0x0420); run(70000);
   check(codeAlert == 2, "a code setting mid-drive tints the CODES tab (MIL + count)");
   car.stored.clear();
+
+  // a monitor reply that parses as nothing: at most one more try, never a request flood
+  car.badMon = true; car.log.clear(); run(30000);
+  int monPolls = 0;
+  for (auto &l : car.log) if (l == "0101") monPolls++;
+  check(monPolls <= 2 && pids[P_RPM].valid, "a malformed monitor reply cannot starve the gauges");
+  car.badMon = false;
+
+  // two computers answering PID 01: a light on the engine must not be lost behind the
+  // transmission's reply, and the mid-drive check must not clear a valid red tint
+  car.twoModules = true; car.stored.push_back(0x0420); boot(); run(5000);
+  nextMonAt = millis() + 100;  // make the mid-drive check happen now
+  run(10000);
+  check(codeAlert == 2, "two modules: the mid-drive check combines both replies (MIL from the engine)");
+  car.twoModules = false; car.stored.clear();
+
+  // the engine's 29-bit physical address is learned from a broadcast reply with the
+  // headers on: the Element's is 0E, not the usual 0x10 guess
+  car.proto = '7'; prefs.remove("proto"); boot(); run(5000);
+  check(engAddr == 0x0E, "the engine's address is learned as 0E, not the 0x10 guess");
+  car.eng10 = true;  // a car whose engine does answer on 0x10: learning must follow the car
+  car.showHeaders = false; car.header = "DB33F1"; engAddr = 0x10; boot(); run(15000);
+  check(engAddr == 0x10, "a car whose engine answers on 0x10: the address is learned as 10");
+  car.eng10 = false;
+
+  // the alert strip must not clip the buttons when there is no alert
+  car.coolC = 88; car.ecuV = 0; tab(PG_LINK); run(3000);
+  check(tft.px[234 * W + 50] != C_BG, "the alert strip leaves the LINK buttons alone when there is no alert");
 
   // ---- a scan after a working connection: the library holds the address until a failed
   // connect or a restart, so NEW ADAPTER restarts with a flag instead of scanning empty
