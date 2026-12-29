@@ -63,6 +63,7 @@ This erases saved settings and code history. **CYD-OBD2's own web installer inst
 | `cyd35` | 3.5" ST7796 480x320, layout drawn centred |
 
 Wrong build = white screen or odd colours. Nothing is damaged, try the next one.
+Two USB ports do not settle it, both chips are used. On an ST7789 board `cyd` typically shows a white background.
 
 ## Tests
 

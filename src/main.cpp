@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.3"
+#define FW_VERSION "0.5.8-honda.4"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -60,8 +60,8 @@
 // Colours
 #define C_BG TFT_BLACK
 #define C_PANEL 0x18E3   // very dark grey
-#define C_EDGE 0x4208    // dark grey
-#define C_LABEL 0x9CF3   // light grey
+#define C_EDGE 0x7BEF    // grey: lighter than upstream, readable in daylight
+#define C_LABEL 0xD69A   // light grey, also lighter than upstream
 #define C_TEXT TFT_WHITE
 #define C_ACCENT 0x05FF  // cyan-blue
 #define C_GOOD 0x07E0
