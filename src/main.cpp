@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.7"
+#define FW_VERSION "0.5.8-honda.8"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -2552,7 +2552,6 @@ static const Btn BTN_PICK = {110, 200, 100, 36};
 static const Btn BTN_HOME = {216, 200, 100, 36};
 static uint32_t nextAttempt = 0;
 static int connectTries = 0;
-static int connectFails = 0;  // in a row; 3 = not in the truck: home mode
 
 static void showConnectProblem(const char *title, const String &l1, const String &l2) {
   showMessage(title, l1, l2, C_WARN);
@@ -2566,18 +2565,45 @@ static void enterInit() {
   nextAttempt = 0;
 }
 
-// Ways to open the RFCOMM link. The library's default connect() forces encryption and
-// authentication, and the PIN it answers pairing with is fixed at 1234 inside its own
-// callback - older adapters (a 2013 BAFX, for one) can refuse a forced-secure link or
-// refuse security altogether, so plain ways go first and the one that answers is
-// remembered per adapter (NVS "cm<mac>"). Channel 1 skips the SDP lookup, for adapters
-// whose service record the ESP32 cannot read.
+// Ways to open the RFCOMM link: {channel, security}. The library's default connect()
+// forces encryption and authentication (ESP_SPP_SEC_ENCRYPT|ESP_SPP_SEC_AUTHENTICATE),
+// which older adapters can refuse; and channel 0 looks the serial service up over SDP
+// first, which adapters with an unreadable service record never answer. Channel 1 opens
+// RFCOMM directly. The way an adapter answered on is remembered (NVS "cm<mac>") and
+// tried first; the others are the fallback. setPin() does apply to outgoing pairing:
+// with ESP_BT_PIN_TYPE_FIXED Bluedroid answers a PIN request with this pin itself.
 static const int CONN_MODES = 4;
 static const int connChan[CONN_MODES] = {0, 1, 0, 1};
 static const esp_spp_sec_t connSec[CONN_MODES] = {ESP_SPP_SEC_NONE, ESP_SPP_SEC_NONE,
                                                   ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE,
                                                   ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE};
 static const char *const connLabel[CONN_MODES] = {"open", "open ch1", "locked", "locked ch1"};
+
+// One ladder step per tryConnect() call, so loop() runs between attempts and the touch
+// stays responsive (a refused link can take 10 s to find out). connLadderFails counts
+// whole failed passes: after two, the adapter is out of reach and home mode follows.
+static const int CONN_MAX_LADDERS = 2;
+static int connStep = 0;             // position in the current adapter's ladder
+static int connOrder[CONN_MODES];    // modes to try, remembered one first
+static int connLadderFails = 0;
+static int connPending = -1;         // mode the link came up on; saved once the ELM answers
+static String connTrace[CONN_MODES]; // what each mode saw, for the failure screen
+
+// What the last attempt saw, from the SPP events (set on the BT task, read after).
+static volatile uint8_t sppSeen;
+#define SPP_REFUSED 1  // pairing/authentication failed
+#define SPP_NO_SDP 2   // SDP lookup got no answer
+#define SPP_NO_SVC 4   // SDP answered, but no serial service offered
+#define SPP_WAS_UP 8   // the link opened...
+#define SPP_CLOSED 16  // ...and the adapter closed it
+static void sppWatch(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
+  if (event == ESP_SPP_CL_INIT_EVT && param->cl_init.status != ESP_SPP_SUCCESS) sppSeen |= SPP_REFUSED;
+  else if (event == ESP_SPP_DISCOVERY_COMP_EVT) {
+    if (param->disc_comp.status != ESP_SPP_SUCCESS) sppSeen |= SPP_NO_SDP;
+    else if (param->disc_comp.scn_num == 0) sppSeen |= SPP_NO_SVC;
+  } else if (event == ESP_SPP_OPEN_EVT) sppSeen |= SPP_WAS_UP;
+  else if (event == ESP_SPP_CLOSE_EVT && (sppSeen & SPP_WAS_UP)) sppSeen |= SPP_CLOSED;
+}
 
 static String adapterModeKey() {
   char b[13];
@@ -2586,54 +2612,68 @@ static String adapterModeKey() {
   return String("cm") + b;
 }
 
-static void tryConnect() {
-  // Most ELM327 clones use PIN 1234, a few 0000: alternate between them.
-  // (with two adapters taking turns, each gets both PINs)
-  SerialBT.setPin((connectTries / (haveAdapter2 ? 2 : 1)) % 2 ? "0000" : "1234");
-  connectTries++;
-  String name = adapterName.length() ? adapterName : macToString(adapterMac);
-  String key = adapterModeKey();
-  int saved = prefs.getUChar(key.c_str(), 255);
-  int order[CONN_MODES];
-  int n = 0;
-  if (saved >= 0 && saved < CONN_MODES) order[n++] = saved;  // the mode this adapter answered on last time goes first
+static void drawConnTrace() {  // a photo of this screen tells which way in failed, and how
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(C_LABEL, C_BG);
   for (int i = 0; i < CONN_MODES; i++)
-    if (i != saved) order[n++] = i;
-  bool ok = false;
-  int used = 0;
-  String tried;
-  for (int i = 0; i < CONN_MODES; i++) {
-    int m = order[i];
-    showMessage("Connecting", name, String("Bluetooth... (") + connLabel[m] + ")");
-    ok = SerialBT.connect(adapterMac, connChan[m], connSec[m]);
-    tried += String(connLabel[m]) + " ";
-    if (ok) {
-      used = m;
-      break;
-    }
+    if (connTrace[i].length()) tft.drawString(connTrace[i], W / 2, 152 + i * 11, 1);
+}
+
+static void tryConnect() {
+  if (connStep == 0) {  // a fresh ladder for the adapter now in the first slot
+    int saved = prefs.getUChar(adapterModeKey().c_str(), 255);
+    int n = 0;
+    if (saved >= 0 && saved < CONN_MODES) connOrder[n++] = saved;  // the mode it answered on last time first
+    for (int i = 0; i < CONN_MODES; i++)
+      if (i != saved) connOrder[n++] = i;
+    for (int i = 0; i < CONN_MODES; i++) connTrace[i] = "";
   }
+  int m = connOrder[connStep];
+  // Most ELM327 clones pair with PIN 1234, a few with 0000: alternate between them.
+  SerialBT.setPin((connectTries++ / (haveAdapter2 ? 2 : 1)) % 2 ? "0000" : "1234");
+  String name = adapterName.length() ? adapterName : macToString(adapterMac);
+  sppSeen = 0;
+  showMessage("Connecting", name, String("Bluetooth... (") + connLabel[m] + ")");
+  uint32_t t0 = millis();
+  bool ok = SerialBT.connect(adapterMac, connChan[m], connSec[m]);
+  float took = (millis() - t0) / 1000.0f;
   if (ok) {
     Serial.println("Bluetooth connected");
-    prefs.putUChar(key.c_str(), used);
     connectTries = 0;
-    connectFails = 0;
+    connLadderFails = 0;
+    connStep = 0;
+    connPending = m;  // saved when the adapter proves it answers ELM commands (tryInit)
     if (haveAdapter2) saveAdapters();  // the one that answered goes first next time
     enterInit();
-  } else {
-    Serial.println("Bluetooth connect failed");
-    const int maxFails = haveAdapter2 ? 4 : 3;
-    if (haveAdapter2) swapAdapters();
-    if (++connectFails >= maxFails) {  // adapter out of reach: probably in the house
-      enterHome();
-      return;
-    }
-    showConnectProblem("Can't reach adapter", "Key ON, phone Bluetooth off? Retrying.",
-                       String("WiFi home mode after ") + (maxFails - connectFails) + (maxFails - connectFails == 1 ? " more try." : " more tries."));
-    tft.setTextDatum(MC_DATUM);  // which ways were tried, so a photo of the screen diagnoses
-    tft.setTextColor(C_LABEL, C_BG);
-    tft.drawString("tried: " + tried, W / 2, 160, 1);
-    nextAttempt = millis() + (haveAdapter2 ? 1500 : 6000);
+    return;
   }
+  const char *why = (sppSeen & SPP_REFUSED)   ? "pairing refused"
+                    : (sppSeen & SPP_CLOSED)  ? "adapter closed it"
+                    : (sppSeen & SPP_NO_SVC)  ? "no serial service"
+                    : (sppSeen & SPP_NO_SDP)  ? "no SDP answer"
+                                              : "no answer";
+  char buf[48];
+  snprintf(buf, sizeof(buf), "%s: %s (%.0f s)", connLabel[m], why, took);
+  connTrace[connStep] = buf;
+  Serial.println(String("Bluetooth connect failed - ") + buf);
+  if (++connStep < CONN_MODES) {  // another way to try; back to loop() so the touch works
+    nextAttempt = millis() + 1000;
+    return;
+  }
+  connStep = 0;  // the whole ladder failed on this adapter
+  String title = String(name) + (haveAdapter2 ? ": no answer" : ": out of reach");
+  if (++connLadderFails >= CONN_MAX_LADDERS) {
+    showConnectProblem(title.c_str(), "Key ON, adapter plugged in?", "WiFi home mode in a few seconds...");
+    drawConnTrace();
+    nextAttempt = millis() + 5000;  // the loop then enters home mode
+    return;
+  }
+  showConnectProblem(title.c_str(), "Key ON, phone Bluetooth off?",
+                     haveAdapter2 ? "Trying the other adapter, then WiFi home mode."
+                                  : "One more round of tries, then WiFi home mode.");
+  drawConnTrace();
+  if (haveAdapter2) swapAdapters();
+  nextAttempt = millis() + (haveAdapter2 ? 1500 : 6000);
 }
 
 static String askElm(const char *cmd) {
@@ -2706,6 +2746,10 @@ static void tryInit() {
     showConnectProblem("No answer from vehicle", "Adapter is connected. Turn the key ON", "(engine running is best). Retrying...");
     nextAttempt = millis() + 6000;
     return;
+  }
+  if (connPending >= 0) {  // the link is up and the adapter answers ELM commands: remember the way in
+    prefs.putUChar(adapterModeKey().c_str(), connPending);
+    connPending = -1;
   }
 #if ELM_REPLY_TIMEOUT_X4MS
   {
@@ -3249,7 +3293,7 @@ static void handleTap(int x, int y) {
 
     case ST_CONNECT:
     case ST_INIT:
-      if (hit(BTN_RETRY, x, y)) nextAttempt = 0;
+      if (hit(BTN_RETRY, x, y)) { nextAttempt = 0; connLadderFails = 0; }
       else if (hit(BTN_PICK, x, y)) enterPick();
       else if (hit(BTN_HOME, x, y)) enterHome();
       return;
@@ -3365,6 +3409,10 @@ void setup() {
     showMessage("Bluetooth failed", "Could not start Bluetooth", "", C_BAD);
     while (true) delay(1000);
   }
+  SerialBT.register_callback(sppWatch);  // remember why a connect attempt failed, for the screen
+  connStep = 0;
+  connLadderFails = 0;
+  connPending = -1;
 
   if (haveAdapter) {
     state = ST_CONNECT;
@@ -3390,7 +3438,10 @@ void loop() {
     case ST_PICK:
       break;
     case ST_CONNECT:
-      if (millis() >= nextAttempt) tryConnect();
+      if (millis() >= nextAttempt) {
+        if (connLadderFails >= CONN_MAX_LADDERS) enterHome();  // two whole ladders failed: not in the truck
+        else tryConnect();
+      }
       break;
     case ST_INIT:
       if (millis() >= nextAttempt) tryInit();
