@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <deque>
+#include <functional>
 // Minimal SPP types, subset of the real esp_spp_api.h (same values where it matters).
 typedef int esp_err_t;
 typedef uint16_t esp_spp_sec_t;
@@ -18,6 +19,7 @@ typedef enum {
 struct esp_spp_cb_param_t {
   struct { esp_spp_status_t status; } cl_init;
   struct { esp_spp_status_t status; int scn_num; } disc_comp;
+  struct { esp_spp_status_t status; uint32_t port_status; } close;
 };
 typedef void (*esp_spp_cb_t)(esp_spp_cb_event_t, esp_spp_cb_param_t *);
 struct BTAddress { uint8_t a[6]; typedef uint8_t N[6]; N *getNative() { return &a; } };
@@ -35,33 +37,47 @@ struct BluetoothSerial : Stream {
   int secMode = 0;                // 0 = any security, 1 = refuses a secured link, 2 = needs one
   bool failOpen = false;          // refuses the security-less modes (no answer at all)
   bool failCh1 = false;           // refuses the channel-1 modes (RFCOMM never opens)
+  bool closeNoOpen = false;       // closes the link without opening it (refuses every connect)
+  bool dropOnce = false;          // the first successful connect drops right after
+  std::string pinOk;              // "" = any PIN; otherwise only this PIN is accepted on secured links
   std::string pin, tries;         // connection attempts: "<last MAC byte>/<pin>/<sec>/<channel> "
   esp_spp_cb_t sppCb = nullptr;
+  std::function<void(bool)> authCb;
+  bool dropPending = false;
   void setPin(const char *p) { pin = p; }
   esp_err_t register_callback(esp_spp_cb_t cb) { sppCb = cb; return 0; }
+  void onAuthComplete(std::function<void(bool)> cb) { authCb = cb; }
   void fireSpp(esp_spp_cb_event_t e, esp_spp_cb_param_t *p) { if (sppCb) sppCb(e, p); }
   bool connect(uint8_t *m, int channel = 0, esp_spp_sec_t sec = ESP_SPP_SEC_SECURED) {
     tries += std::to_string(m[5]) + "/" + pin + "/" + std::to_string(sec) + "/" + std::to_string(channel) + " ";
     bool secured = sec != ESP_SPP_SEC_NONE;
+    esp_spp_cb_param_t p{};
     if ((channel == 1 && failCh1) || (channel == 0 && failOpen)) {  // page or SDP gets no answer
       if (channel == 0) {
-        esp_spp_cb_param_t p{};
         p.disc_comp.status = ESP_SPP_FAILURE;
         fireSpp(ESP_SPP_DISCOVERY_COMP_EVT, &p);
       }
       return up = false;
     }
-    if (secMode == 1 && secured) {  // pairing refused by the adapter
-      esp_spp_cb_param_t p{};
-      p.cl_init.status = ESP_SPP_FAILURE;
-      fireSpp(ESP_SPP_CL_INIT_EVT, &p);
+    if (closeNoOpen) {  // the adapter refuses the link outright
+      fireSpp(ESP_SPP_CLOSE_EVT, &p);
+      return up = false;
+    }
+    if (secured && ((secMode == 1) || (pinOk.length() && pinOk != pin))) {  // pairing refused
+      if (authCb) authCb(false);
       return up = false;
     }
     bool secOk = secMode == 0 || (secMode == 1 ? !secured : secured);
-    return up = secOk && (reachable < 0 || reachable == m[5]);
+    if (!secOk || (reachable >= 0 && reachable != m[5])) return up = false;
+    up = true;
+    if (dropOnce) { dropOnce = false; dropPending = true; }
+    return true;
   }
-  void disconnect() { up = false; }
-  bool connected() { return up; }
+  void disconnect() { up = false; dropPending = false; }
+  bool connected() {
+    if (dropPending) { dropPending = false; up = false; }
+    return up;
+  }
   BTScanResults *discover(int) { static BTScanResults r; return &r; }
   void discoverClear() {}
   int available() override { return millis() >= readyAt ? rx.size() : 0; }

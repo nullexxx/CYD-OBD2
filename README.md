@@ -130,7 +130,7 @@ The dot at the top right is green when data is arriving, amber when the adapter 
 
 Bring the CYD into the house to read its saved code history on your phone or computer, or to update it.
 
-- **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
+- **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it after two full rounds of connection tries (a round walks six ways in: open/locked, SDP/discovered channel, both PINs — the screen lists what each way saw), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. **RETRY** gives it another round. Bluetooth is shut down and WiFi starts in home mode.
 - **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
 - **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
@@ -144,7 +144,7 @@ Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install
 
 1. **Touch calibration:** tap the 5 crosshairs. Hold a finger on the screen during startup to redo it later.
 2. **Adapter scan:** with the ELM327 plugged in and the key ON, the CYD scans for 10 s. If exactly one device looks like an OBD adapter it is used automatically. Otherwise, tap yours in the list. The choice is remembered.
-3. It pairs using PIN `1234`, or `0000` on the next try. Disconnect the adapter from your phone first: it accepts one connection at a time.
+3. It pairs using PIN `1234` or `0000` (both are tried on secured links; plain links go first, since some older adapters refuse them). The way your adapter answered on is remembered and tried first from then on. Disconnect the adapter from your phone first: it accepts one connection at a time.
 4. The first protocol search can take up to 30 s. The protocol the car answers on is remembered, so later starts skip
    the search and connect right away.
 

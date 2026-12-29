@@ -529,27 +529,51 @@ int main() {
   check(state == ST_RUN && adapterMac[5] == 3, "only the other car's adapter in range: found by itself (" + SerialBT.tries + ")");
   SerialBT.reachable = 77; SerialBT.tries = ""; SerialBT.up = false; run(40000);
   check(state == ST_HOME &&
-        SerialBT.tries == "3/1234/0/0 3/1234/0/1 3/0000/54/0 3/0000/54/1 "
-                          "9/1234/0/0 9/1234/0/1 9/0000/54/0 9/0000/54/1 ",
-        "neither in range: both adapters, all four link modes and both PINs, then home mode");
-  // ---- link modes (a 2013 BAFX refused the library's forced encryption+authentication):
+        SerialBT.tries == "3/1234/0/0 3/0000/0/1 3/1234/54/0 3/0000/54/0 3/1234/54/1 3/0000/54/1 "
+                          "9/1234/0/0 9/0000/0/1 9/1234/54/0 9/0000/54/0 9/1234/54/1 9/0000/54/1 ",
+        "neither in range: both adapters, all six link steps and both PINs, then home mode");
+  // ---- link steps (a 2013 BAFX refused the library's forced encryption+authentication):
   // the ladder has to find the way in, remember it, and try it first next time.
   // tries entries are "<mac byte>/<pin>/<security>/<channel>"; 54 = encrypt+authenticate.
+  // steps: 0 open, 1 open ch1, 2 locked 1234, 3 locked 0000, 4 locked ch1 1234, 5 locked ch1 0000.
   auto attempts = [](void) { int n = 0; for (char c : SerialBT.tries) n += c == ' '; return n; };
   auto endsWith = [](const std::string &s) { return s.compare(s.size() - 6, 6, "/54/0 ") == 0; };
   SerialBT.reachable = -1; SerialBT.secMode = 1; SerialBT.tries = ""; boot();
   check(state == ST_RUN && attempts() == 1 && SerialBT.tries == "3/1234/0/0 ",
-        "an adapter that refuses a secured link: connects open on the first mode (" + SerialBT.tries + ")");
+        "an adapter that refuses a secured link: connects open on the first step (" + SerialBT.tries + ")");
   SerialBT.secMode = 2; SerialBT.tries = ""; boot();
-  check(state == ST_RUN && attempts() == 3 && SerialBT.tries == "3/1234/0/0 3/1234/0/1 3/0000/54/0 ",
-        "an adapter that needs pairing: the ladder climbs to the locked mode (" + SerialBT.tries + ")");
+  check(state == ST_RUN && attempts() == 3 && SerialBT.tries == "3/1234/0/0 3/0000/0/1 3/1234/54/0 ",
+        "an adapter that needs pairing: the ladder climbs to the locked step (" + SerialBT.tries + ")");
   SerialBT.secMode = 0; SerialBT.tries = ""; boot();
   check(state == ST_RUN && attempts() == 1 && endsWith(SerialBT.tries),
-        "the mode that answered is saved and tried first after a reboot (" + SerialBT.tries + ")");
+        "the step that answered is saved and tried first after a reboot (" + SerialBT.tries + ")");
   SerialBT.failOpen = true; SerialBT.tries = ""; boot();
   check(state == ST_RUN && attempts() == 3 && SerialBT.tries == "3/1234/54/0 3/1234/0/0 3/0000/0/1 ",
-        "a mode that stops answering: saved one first, then the rest of the ladder (" + SerialBT.tries + ")");
+        "a step that stops answering: saved one first, then the rest of the ladder (" + SerialBT.tries + ")");
   SerialBT.failOpen = false; SerialBT.reachable = -1;
+  // a secured link must offer both common PINs, not just one (the 2013 BAFX pairs with 1234)
+  prefs.putUChar(adapterModeKey().c_str(), 255);
+  SerialBT.secMode = 2; SerialBT.pinOk = "0000"; SerialBT.tries = ""; boot();
+  check(state == ST_RUN && attempts() == 4 && SerialBT.tries == "3/1234/0/0 3/0000/0/1 3/1234/54/0 3/0000/54/0 ",
+        "a secured link offers both PINs: 1234 refused, connects on 0000 (" + SerialBT.tries + ")");
+  // a link the adapter closes without opening is a refusal, not "no answer"
+  SerialBT.secMode = 0; SerialBT.pinOk = ""; SerialBT.closeNoOpen = true; SerialBT.tries = ""; boot();
+  check(state == ST_HOME && attempts() == 12 && connTrace[0].indexOf("refused") >= 0,
+        "a link closed without opening is reported as refused (" + SerialBT.tries + ")");
+  SerialBT.closeNoOpen = false;
+  // a link that opens and is then dropped counts as a failed step and climbs the ladder
+  // (clear adapter 3's saved step explicitly: the slot may have swapped since)
+  char cmk[15]; snprintf(cmk, sizeof(cmk), "cm%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  prefs.putUChar(cmk, 255);
+  SerialBT.dropOnce = true; SerialBT.tries = ""; boot();
+  check(state == ST_RUN && attempts() == 2 && SerialBT.tries == "3/1234/0/0 3/0000/0/1 ",
+        "a link that opens and drops: failed step, climbs the ladder (" + SerialBT.tries + ")");
+  // picking a new adapter after a failed ladder must try it, not go straight home
+  connLadderFails = 2; SerialBT.tries = "";
+  Found pick; pick.name = "OBDII 2"; memcpy(pick.mac, mac, 6); pick.mac[5] = 9;
+  useAdapter(pick); run(20000);
+  check(state == ST_RUN && adapterMac[5] == 9 && SerialBT.tries.length() > 0,
+        "picking a new adapter after a failed ladder tries it instead of going home (" + SerialBT.tries + ")");
   // ---- another make
   car.atfC = 0; car.vin = "1GCRCSE0XBZ000000"; car.proto = '6'; car.log.clear(); boot(); tab(PG_MORE); run(6000);
   check(profile == &PROF_SILVERADO && asked("221940"), "a Silverado is still recognised as one");
