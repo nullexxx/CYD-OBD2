@@ -791,6 +791,39 @@ int main() {
   check(engAddr == 0x0E, "the learner copes with raw-frame headers too (DLC + ISO-TP + padding)");
   car.hdrPadded = false;
 
+  // trip data must not cross cars: no VIN, the user picks the Accord — the Element's saved
+  // trip must not load under the Accord's key (and the Accord's miles must save to the Accord)
+  car.answers0902 = false; car.longReplies = true; car.byHand = 2;
+  prefs.putDouble("tmi_ELEM", 200.0); prefs.putDouble("tga_ELEM", 6.0); prefs.putUShort("mpgf_ELEM", 12000);
+  prefs.remove("cars"); prefs.remove("tmi_ACLX"); prefs.remove("mpgf_ACLX");
+  trip = Trip(); tripCarLoaded = "";
+  tapWhen = "Honda Accord LX / LX-P"; tapX = 100; tapY = CHOICE_BTN[1].y + 10; boot();
+  check(profile == &PROF_ACCORD_LX && tripCarLoaded == "ACLX" && trip.miles < 1 && mpgFactor < 1.01f,
+        "no VIN + Accord chosen: the Accord's own (empty) trip loads, not the Element's 200 miles");
+  drive(4, 45, 14); run(150000);  // a couple of miles
+  check(prefs.getDouble("tmi_ACLX", 0) > 0.5 && prefs.getDouble("tmi_ELEM", 0) == 200.0,
+        "the Accord's miles save under the Accord; the Element's 200 stay untouched");
+  drive(0, 0, 0); run(3000);  // stopped: no more miles pile on during the switch boot
+  tapWhen = "Honda Element"; tapX = 100; tapY = CHOICE_BTN[0].y + 10; prefs.remove("cars"); boot();
+  check(tripCarLoaded == "ELEM" && trip.miles == 200.0, "back in the Element: its own 200 miles load, intact");
+  prefs.remove("tmi_ELEM"); prefs.remove("tga_ELEM"); prefs.remove("mpgf_ELEM");
+  prefs.remove("tmi_ACLX"); prefs.remove("tga_ACLX"); prefs.remove("mpgf_ACLX");
+  trip = Trip(); tripSavedMiles = 0; tripCarLoaded = "";
+
+  // a pending list cut short by the adapter must not mark saved codes as gone: the by-hand
+  // read fails too (the clone fault), so the list is not authoritative
+  car.answers0902 = true; car.longReplies = true; car.byHand = 2;
+  car.vin = "5J6YH18907L000000"; car.stored.clear(); car.pending = {0x0301, 0x0302, 0x0303, 0x0420};
+  prefs.remove("hist"); prefs.remove("cars"); boot();
+  check(histCount == 4, "4 pending codes recorded in the history");
+  car.longReplies = false; car.byHand = 0;  // the adapter drops everything past the first frame
+  boot();
+  bool anyGone = false;
+  for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) anyGone = true;
+  check(!anyGone && codesNote.indexOf("cut short") >= 0,
+        "a cut-short pending list marks nothing gone, and says so");
+  car.longReplies = true; car.byHand = 2; car.pending.clear(); prefs.remove("hist");
+
   // the alert strip must not clip the buttons when there is no alert
   car.coolC = 88; car.ecuV = 0; tab(PG_LINK); run(3000);
   check(tft.px[234 * W + 50] != C_BG, "the alert strip leaves the LINK buttons alone when there is no alert");

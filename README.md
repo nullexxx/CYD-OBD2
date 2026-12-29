@@ -5,8 +5,10 @@ Element SC (5-speed manual)** and a **2009 Honda Accord (automatic)**. OBD-II ga
 2.8" "Cheap Yellow Display" (ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter. It reads the VIN and
 sets itself up for the car it is plugged into.
 
-> **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects and reads live
-> values. Driving, codes and the Accord are so far only tested in the simulator (`test/sim`).
+> **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects, reads live
+> values (~13 readings/s), reads the VIN and identifies the car from it, learns the engine's CAN address, and the
+> by-hand long-reply read works (engine running). Driving features (gauge accuracy, trip, range), code read/clear and
+> the Accord are so far only tested in the simulator (`test/sim`).
 
 | | |
 |---|---|
@@ -49,7 +51,8 @@ sets itself up for the car it is plugged into.
   library refuses to scan while it still holds the connected adapter's address.)
 - **Long replies fetched by hand.** Many ELM327 clones never tell the car to send the rest of a long reply (VIN, more
   than two codes, transmission fluid temperature). When that happens the firmware does that part of the protocol
-  itself. Works in the simulator; not yet confirmed on a real clone.
+  itself. Confirmed on the real Element and clone (VIN by hand, engine running); with the key on and the engine off
+  the clone may drop the continuation frames — run the adapter test with the engine running to check.
 - **No VIN?** Some cars don't report one, and cheap ELM327 clones can drop the long reply it comes in. The CYD then asks
   once which car it is and recognises it from then on by the list of values its engine computer supports. Change the
   answer by tapping Vehicle on the LINK page.
@@ -81,7 +84,8 @@ Two USB ports do not settle it, both chips are used. On an ST7789 board `cyd` ty
 ## Tests
 
 `pio run -e cyd` once (downloads the libraries), then `test/sim/run.sh`. It runs the real firmware code on a PC against
-a simulated ELM327, Element and Accord, and saves the screens in `test/sim/out`.
+a simulated ELM327, Element and Accord, and saves the screens in `test/sim/out`. CI runs it on every push: a failing
+test fails the build.
 
 ## Credit
 
@@ -140,7 +144,9 @@ The dot at the top right is green when data is arriving, amber when the adapter 
 Bring the CYD into the house to read its saved code history on your phone or computer, or to update it.
 
 - **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it after two full rounds of connection tries (a round walks six ways in: open/locked, SDP/discovered channel, both PINs — the screen lists what each way saw), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. **RETRY** gives it another round. Bluetooth is shut down and WiFi starts in home mode.
-- **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
+- **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.7.2, pinned by
+  commit). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to
+  5 networks. The **WIFI** button on the home screen opens the picker again.
 - **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
 - **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
@@ -169,7 +175,9 @@ pio run -e cyd -t upload
 
 Prebuilt `cyd` binaries are in `bin/`. On Windows, `.\flash.ps1` finds the CH340 port and flashes them with esptool.
 
-Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, TouchWifiProvisioner 1.6.8 with `lvgl/lvgl@8.4.0` (`src/lv_conf.h` is trimmed to what the picker uses), ElegantOTA. Trouble codes are parsed by this project rather than by ELMduino, because ELMduino's parser assumes the CAN reply layout and misreads J1850 replies.
+Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, TouchWifiProvisioner 1.7.2 (pinned by commit) with
+`lvgl/lvgl@8.4.0` (`src/lv_conf.h` is trimmed to what the picker uses), ElegantOTA. Trouble codes are parsed by this
+project rather than by ELMduino, because ELMduino's parser assumes the CAN reply layout and misreads J1850 replies.
 
 ## Power
 

@@ -31,6 +31,13 @@ jobs:
       - name: Build firmware
         run: pio run -e ${{ matrix.env }}
 
+      # The simulator compiles the real src/main.cpp against stubs and runs the whole
+      # feature set; a failing test must not produce a release (only the cyd libdeps
+      # are needed, so it runs once, on that matrix entry).
+      - name: Run simulator tests
+        if: matrix.env == 'cyd'
+        run: ./test/sim/run.sh "$PWD/.pio/libdeps/cyd"
+
       - name: Build merged flash image
         run: |
           B=.pio/build/${{ matrix.env }}

@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.13"
+#define FW_VERSION "0.5.8-honda.14"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -1094,8 +1094,9 @@ static void drawMoreStatic() {
     // the range tile takes the right-hand column (x 216+), so the notes stay in the
     // left two columns: keep them inside 204 px
     tft.drawString(String("MPG: ") + (haveMaf() ? "airflow sensor." : "manifold pressure."), 8, y + 20, 2);
-    if (mpgFactor == 1.0f && profile->spec->tankGal > 0) drawFit("Range: fuel x trip MPG.", 8, y + 40, 2, 204);
-    else if (mpgFactor == 1.0f) drawFit("Tap MPG trip to calibrate.", 8, y + 40, 2, 204);
+    // uncalibrated: the actionable hint wins over the range explanation (both cannot fit,
+    // and a range figure is only as good as the calibration behind it)
+    if (mpgFactor == 1.0f) drawFit("Tap MPG trip to calibrate.", 8, y + 40, 2, 204);
     else drawFit(String("Calibrated x") + String(mpgFactor, 2) + String(". Tap MPG trip to change."), 8, y + 40, 2, 204);
   } else if (isDiesel) tft.drawString("Diesel: no fuel trims. Boost is on GAUGES.", 8, y + 20, 2);
   else if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
@@ -1554,6 +1555,22 @@ static int longReply(const char *request, uint8_t target, uint8_t *out, int maxO
 //   J1850 / ISO: 7-byte frames "43 a1 b1 a2 b2 a3 b3", one per 3 codes (and per module), padded with 00 00.
 //   CAN:         "43 <count> a1 b1 ...", one block per module.
 // Returns how many of the announced codes were missing from the reply (cut short by the adapter).
+static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending);
+
+// Returns whether the list came through complete: a reply cut short by the adapter is
+// retried by hand, and if that fails too the caller must not treat the list as authoritative
+// (a stored code missing from a short list would otherwise be marked "Gone" in the history).
+static bool parseDtcReply(const char *payload, uint8_t svc, bool pending) {
+  uint8_t b[128];
+  int missing = parseDtcBytes(b, payloadBytes(payload, b, sizeof(b)), svc, pending);
+  if (missing) {
+    int n = longReply(svc == 0x43 ? "03" : "07", engAddr, b, sizeof(b));  // get the rest ourselves
+    if (n < 2 || b[0] != svc) return false;  // the by-hand read brought nothing: still incomplete
+    missing = parseDtcBytes(b, n, svc, pending);  // the whole list again: dedup keeps it honest
+  }
+  return missing == 0;
+}
+
 static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
   int i = 0, missing = 0;
   while (i < n && b[i] == svc) {
@@ -1569,13 +1586,6 @@ static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
     }
   }
   return missing;
-}
-
-static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
-  uint8_t b[128];
-  if (parseDtcBytes(b, payloadBytes(payload, b, sizeof(b)), svc, pending) == 0) return;
-  int n = longReply(svc == 0x43 ? "03" : "07", engAddr, b, sizeof(b));  // get the rest ourselves
-  parseDtcBytes(b, n, svc, pending);
 }
 
 // GM CAN trucks (6L80 etc.): Mode 22 PID 1940 from the transmission module at CAN id 7E2,
@@ -1972,8 +1982,11 @@ static void readCodes(bool show = true) {
 
     s = elm.sendCommand_Blocking("07");
     Serial.printf("07 -> %d '%s'\n", s, elm.payload);
-    if (s == ELM_SUCCESS) parseDtcReply(elm.payload, 0x47, true);
-    pendingReadOk = s == ELM_SUCCESS || s == ELM_NO_DATA;
+    pendingReadOk = s == ELM_NO_DATA;  // nothing pending: complete by definition
+    if (s == ELM_SUCCESS) {
+      pendingReadOk = parseDtcReply(elm.payload, 0x47, true);
+      if (!pendingReadOk) codesNote = "The pending list was cut short: saved codes were not marked gone.";
+    }
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
 
@@ -1982,7 +1995,8 @@ static void readCodes(bool show = true) {
     for (int i = 0; i < dtcCount; i++) nStored += !dtcs[i].pending;
     bool anyStored = nStored > 0;
     if (nStored < milCount) {  // some clone adapters pass on only the first two codes
-      codesNote = String("Car has ") + milCount + " codes, adapter only passed on " + nStored + ".";
+      codesNote = String("Car has ") + milCount + " codes, adapter only passed on " + nStored +
+                  ". Try with the engine running.";
       codesShort = true;
       pendingReadOk = false;  // so don't mark the missing ones as gone
     }
@@ -2488,8 +2502,7 @@ static void adapterTest() {
   }
   tft.setTextColor(C_ACCENT, C_BG);
   tft.drawString("Take a photo, then tap to go back.", 4, 228, 1);
-  int tx, ty;
-  while (!getTap(tx, ty)) delay(5);
+  holdMessage(60000);  // a screen nobody taps must not stall the polling loop for good
 }
 
 // The adapter's voltage reading is off: set it to what a multimeter shows on the battery.
@@ -2513,8 +2526,8 @@ static void adjustVolts() {
     tft.setTextPadding(200);
     tft.drawString(String(shown, 1) + " V", W / 2, 88, 4);
     tft.setTextPadding(0);
-    int i = waitForButton(B, 6, 0);
-    if (i == 4) return;
+    int i = waitForButton(B, 6, 60000);  // 60 s of no tapping: back to the gauges, alerts and all
+    if (i == 4 || i < 0) return;  // CANCEL (or timed out)
     if (i == 5) break;
     shown = constrain(shown + STEP[i], 9.0f, 18.0f);
   }
@@ -2555,8 +2568,8 @@ static void calibrateMpg() {
     tft.setTextPadding(200);
     tft.drawString(String(actual, 1) + " MPG", W / 2, 84, 4);
     tft.setTextPadding(0);
-    int i = waitForButton(B, 7, 0);
-    if (i == 5) return;  // CANCEL
+    int i = waitForButton(B, 7, 60000);  // 60 s of no tapping: back to the gauges, alerts and all
+    if (i == 5 || i < 0) return;  // CANCEL (or timed out)
     if (i == 4) {        // RESET TRIP: do it at the fill-up you start from
       trip.reset();
       tripSavedMiles = 0;
@@ -2948,6 +2961,23 @@ static bool carReportsVolts() {
   return v > 6 && v < 18;
 }
 
+// First look at this car this power-up: load its saved trip and MPG correction. Called once
+// the profile is settled — the VIN read, the PID-map match and the user's "which car" choice
+// can all change it, and loading before that risks keeping one car's trip under another's.
+static void loadTripForCar() {
+  if (tripCarLoaded == profile->id) return;
+  if (tripCarLoaded.length()) {      // leaving another car: keep its trip current in NVS
+    prefs.putDouble((String("tmi_") + tripCarLoaded).c_str(), trip.miles);
+    prefs.putDouble((String("tga_") + tripCarLoaded).c_str(), trip.gallons);
+  }
+  tripCarLoaded = profile->id;
+  trip.miles = prefs.getDouble((String("tmi_") + profile->id).c_str(), 0);
+  trip.gallons = prefs.getDouble((String("tga_") + profile->id).c_str(), 0);
+  trip.last = 0;  // the parked gap is not driving
+  tripSavedMiles = trip.miles;
+  mpgFactor = prefs.getUShort((String("mpgf_") + profile->id).c_str(), 10000) / 10000.0f;
+}
+
 static void tryInit() {
   if (elm.payload) { free(elm.payload); elm.payload = nullptr; }  // begin() mallocs it again; no leak per retry
   if (!SerialBT.connected()) {
@@ -3030,22 +3060,11 @@ static void tryInit() {
   showMessage("Talking to the vehicle", "Reading the VIN...", protoText);
   learnEngAddr();  // the engine's 29-bit physical address, before the VIN / long-reply reads
   detectVehicle(pc);
-  if (tripCarLoaded != profile->id) {  // first look at this car this power-up: load its saved trip
-    if (tripCarLoaded.length()) {      // leaving another car: keep its trip current in NVS
-      prefs.putDouble((String("tmi_") + tripCarLoaded).c_str(), trip.miles);
-      prefs.putDouble((String("tga_") + tripCarLoaded).c_str(), trip.gallons);
-    }
-    tripCarLoaded = profile->id;
-    trip.miles = prefs.getDouble((String("tmi_") + profile->id).c_str(), 0);
-    trip.gallons = prefs.getDouble((String("tga_") + profile->id).c_str(), 0);
-    trip.last = 0;  // the parked gap is not driving
-    tripSavedMiles = trip.miles;
-    mpgFactor = prefs.getUShort((String("mpgf_") + profile->id).c_str(), 10000) / 10000.0f;
-  }
   showMessage("Talking to the vehicle", "Checking what it reports...", profile->name);
   readSupportedPids();
   identifyWithoutVin();
   detectDiesel();
+  loadTripForCar();  // the profile is settled now: VIN, PID-map match or the user's choice
   ecuVolts = carReportsVolts();
   histStartDrive();
   // Check for codes once per connection, so the history builds up without tapping READ.
@@ -3592,6 +3611,7 @@ static void handleTap(int x, int y) {
     } else if (hit(ROW_VEHICLE, x, y) && !vin.length()) {
       finishPending();
       askWhichCar(30000);
+      loadTripForCar();  // the choice may have changed the profile: its trip is the one to keep
       histStartDrive();
       resetPids();
       drawPage();
