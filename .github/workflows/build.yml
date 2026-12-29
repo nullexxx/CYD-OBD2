@@ -39,11 +39,11 @@ jobs:
           # partitions.csv layout: bootloader 0x1000, partitions 0x8000, otadata 0xe000, app0 0x10000.
           # The factory image is flashed at offset 0 (web installer / esptool).
           esptool.py --chip esp32 merge_bin \
-            -o dist/CYD-OBD-${{ matrix.env }}-factory.bin \
+            -o dist/Element-OBD-${{ matrix.env }}-factory.bin \
             --flash_mode dio --flash_freq 40m --flash_size 4MB \
             0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT" 0x10000 $B/firmware.bin
-          # App-only image for WiFi updates (http://cyd-obd2.local/update).
-          cp $B/firmware.bin dist/CYD-OBD-${{ matrix.env }}-firmware.bin
+          # App-only image for WiFi updates (http://element-obd.local/update).
+          cp $B/firmware.bin dist/Element-OBD-${{ matrix.env }}-firmware.bin
           ls -l dist
 
       - uses: actions/upload-artifact@v4
@@ -63,15 +63,14 @@ jobs:
       - run: ls -l dist
       - uses: softprops/action-gh-release@v2
         with:
-          name: CYD-OBD ${{ github.ref_name }}
+          name: Element OBD ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/*
           body: |
-            ## Easiest: the web installer
+            2007 Honda Element SC version of [CYD-OBD2](https://github.com/Grey-Lancaster/CYD-OBD2).
 
-            ### [➡ Open the Web Installer](https://grey-lancaster.github.io/CYD-OBD2/)
-
-            Use **Chrome or Edge on a computer**, plug the CYD in by USB, pick your board and click Install.
+            Open the [ESP web flasher](https://espressif.github.io/esptool-js/) in **Chrome or Edge**, connect the CYD
+            by USB, set the address to `0x0` and program the `*-factory.bin` for your board.
 
             | Build file | Display |
             | --- | --- |
@@ -82,11 +81,10 @@ jobs:
 
             Wrong file = white screen or a negative picture. Nothing is damaged, just try another one.
 
-            The vehicle is not a build option: the CYD reads the VIN and picks the profile itself.
             Needs a **Bluetooth Classic ELM327** adapter (the common cheap kind that pairs with PIN 1234).
 
             `*-factory.bin` is the complete image, flashed at offset 0:
-            `esptool.py --chip esp32 write_flash 0x0 CYD-OBD-cyd-factory.bin`
+            `esptool.py --chip esp32 write_flash 0x0 Element-OBD-cyd-factory.bin`
 
-            `*-firmware.bin` is the app only, for WiFi updates: open `http://cyd-obd2.local/update`
+            `*-firmware.bin` is the app only, for WiFi updates: open `http://element-obd.local/update`
             (home mode) and upload the one for your board. Settings and code history are kept.

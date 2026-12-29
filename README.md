@@ -1,4 +1,63 @@
-# CYD-OBD2
+# Element OBD
+
+[CYD-OBD2](https://github.com/Grey-Lancaster/CYD-OBD2) by Grey-Lancaster, tailored to a **2007 Honda Element SC
+with the 5-speed manual**. OBD-II gauges and a trouble-code reader on a 2.8" "Cheap Yellow Display"
+(ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter.
+
+> **Status:** tested against a simulated adapter and car (`test/sim`), **not yet in a real Element**.
+
+| | |
+|---|---|
+| ![Gauges with estimated gear](docs/img/element-gauges.png) | ![Fuel economy](docs/img/element-more.png) |
+| ![Readiness monitors](docs/img/element-ready.png) | ![Trouble code with a first thing to check](docs/img/element-code.png) |
+
+(Pictures drawn by the simulator.)
+
+## What is different from CYD-OBD2
+
+- **Knows the Element.** Recognised by its VIN (`5J6YH...`). If the car reports no VIN it is still treated as the
+  Element; upstream takes any CAN car without a VIN for a Silverado and sends it GM transmission requests.
+- **Gear display**, worked out from RPM and speed with Honda's published ratios (3.533 / 2.042 / 1.355 / 1.028 /
+  0.825, final drive 4.765) and the SC's P225/55R18 tyres. Shows "-" with the clutch in, stopped or below 1000 rpm.
+  Other tyre size: change `EL_TYRE_REVS_PER_MILE` in `src/element.h`.
+- **RPM bar** to 7000, amber from 6000, red from the 6500 redline.
+- **MORE:** current and trip MPG instead of the V8 / GM-only tiles. Estimated from the airflow sensor, or from
+  manifold pressure if the car reports no airflow. Check it against a fill-up before trusting it.
+- **READY tab:** emissions readiness monitors, plus miles and warm-ups since the codes were cleared. The verdict
+  follows the federal rule for 2001 and newer cars (at most one monitor not ready); your state may be stricter.
+- **Honda code descriptions** (P1xxx, VTEC, VTC) and a "check this first" tip on common ones.
+- Home mode web page is at `http://element-obd.local`.
+
+Other vehicles still work: a VIN from another car gets CYD-OBD2's own profiles.
+
+## Install
+
+Use the `*-factory.bin` for your board with the [ESP web flasher](https://espressif.github.io/esptool-js/) (Chrome or
+Edge): Connect, set the flash address to `0x0`, choose the file, Program, then press the board's reset button.
+This erases saved settings and code history. **CYD-OBD2's own web installer installs the original, not this version.**
+
+| Build | Board |
+|---|---|
+| `cyd` | 2.8" ILI9341, normal colours (standard CYD, try first) |
+| `cyd2usb` | 2.8" ST7789 (many "2 USB" boards) |
+| `cyd2b` | 2.8" ILI9341, inverted colours |
+| `cyd35` | 3.5" ST7796 480x320, layout drawn centred |
+
+Wrong build = white screen or odd colours. Nothing is damaged, try the next one.
+
+## Tests
+
+`pio run -e cyd` once (downloads the libraries), then `test/sim/run.sh`. It runs the real firmware code on a PC against
+a simulated ELM327 and Element, and saves the screens in `test/sim/out`.
+
+## Credit
+
+Nearly all of this is Grey-Lancaster's work. The original has no licence file, so ask its author before
+redistributing it beyond a GitHub fork.
+
+---
+
+# Original CYD-OBD2 documentation
 
 OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chevy Silverado**, running on a 2.8" "Cheap Yellow Display" (ESP32-2432S028, ILI9341) and talking to a **Bluetooth Classic ELM327** adapter. The same CYD and dongle move between trucks.
 
@@ -49,9 +108,9 @@ Bring the CYD into the house to read its saved code history on your phone or com
 
 - **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
 - **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
-- **Web page:** `http://cyd-obd2.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
+- **Web page:** `http://element-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
-- **Firmware updates over WiFi:** `http://cyd-obd2.local/update` (ElegantOTA). Upload `CYD-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
+- **Firmware updates over WiFi:** `http://element-obd.local/update` (ElegantOTA). Upload `Element-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
 - **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the vehicle again.
 - **Display settings** (on the web page): **Invert colours** (for a panel that shows a negative picture) and **Rotate 180°** (USB on the left; touch follows, no recalibration needed). They take effect at once and are remembered.
 
@@ -65,19 +124,6 @@ Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install
 4. The first protocol search can take up to 30 s.
 
 On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. The Silverado's CAN bus is much faster; the ELM327 clone is then the limit. RPM and speed are polled every other request. PIDs the vehicle doesn't support are skipped and retried once a minute.
-
-## Install
-
-**Web installer:** <https://grey-lancaster.github.io/CYD-OBD2/>. Use Chrome or Edge, pick your board from the dropdown and click Install. You don't pick a vehicle: it is detected at runtime.
-
-| Build | Board |
-|---|---|
-| `cyd` | 2.8" ILI9341, normal colours (standard CYD, try first) |
-| `cyd2usb` | 2.8" ST7789 ("2 USB" boards) |
-| `cyd2b` | 2.8" ILI9341, inverted colours |
-| `cyd35` | 3.5" ST7796 480×320. The 2.8" layout is drawn centred, and touch goes through TFT_eSPI because it shares the display's SPI bus. |
-
-Releases (`v*` tags) are built by GitHub Actions and carry `CYD-OBD-<build>-factory.bin` images (flash at offset 0) and `CYD-OBD-<build>-firmware.bin` app images for WiFi updates.
 
 ## Build / flash
 
