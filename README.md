@@ -5,7 +5,8 @@ Element SC (5-speed manual)** and a **2009 Honda Accord (automatic)**. OBD-II ga
 2.8" "Cheap Yellow Display" (ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter. It reads the VIN and
 sets itself up for the car it is plugged into.
 
-> **Status:** tested against a simulated adapter and cars (`test/sim`), **not yet in a real one**.
+> **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects and reads live
+> values. Driving, codes and the Accord are so far only tested in the simulator (`test/sim`).
 
 | | |
 |---|---|
@@ -36,7 +37,13 @@ sets itself up for the car it is plugged into.
 - **Honda code descriptions** (P1xxx, VTEC, VTC) and a "check this first" tip on common ones.
 - **Two adapters** are remembered, so each car can keep its own. Add the second with NEW ADAPTER; after that the CYD
   finds whichever is in range.
-- Without a VIN the car is taken for the Element. Upstream takes any CAN car without one for a Silverado and sends it
+- **No VIN?** Some cars don't report one, and cheap ELM327 clones can drop the long reply it comes in. The CYD then asks
+  once which car it is and recognises it from then on by the list of values its engine computer supports. Change the
+  answer by tapping Vehicle on the LINK page.
+- **Clone adapter help:** tap VIN on the LINK page to see the adapter's raw replies; tap Battery to correct a wrong
+  voltage against a multimeter (used only if the car does not report its own). CODES warns when the adapter passes on
+  fewer codes than the car says it has.
+- Upstream takes any CAN car without a VIN for a Silverado and sends it
   GM transmission requests.
 - Each car has its own code history. The home mode web page is at `http://honda-obd.local`.
 
@@ -51,7 +58,7 @@ This erases saved settings and code history. **CYD-OBD2's own web installer inst
 | Build | Board |
 |---|---|
 | `cyd` | 2.8" ILI9341, normal colours (standard CYD, try first) |
-| `cyd2usb` | 2.8" ST7789 (many "2 USB" boards) |
+| `cyd2usb` | 2.8" ST7789 (many "2 USB" boards; panel marked TPM408-2.8 works) |
 | `cyd2b` | 2.8" ILI9341, inverted colours |
 | `cyd35` | 3.5" ST7796 480x320, layout drawn centred |
 

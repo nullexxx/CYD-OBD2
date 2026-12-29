@@ -6,7 +6,8 @@
 
 static uint64_t simUs = 1000;
 uint32_t millis() { simUs += 15; return simUs / 1000; }
-void delay(uint32_t ms) { simUs += ms * 1000ull; }
+void simTick();
+void delay(uint32_t ms) { simUs += ms * 1000ull; simTick(); }
 bool g_quiet = true;
 SerialPort Serial;
 EspClass ESP;
@@ -65,6 +66,9 @@ ElegantOTAClass ElegantOTA;
 struct Car {
   std::string vin = "5J6YH18907L000000";  // made-up serial number
   char proto = '6';
+  bool longReplies = true;      // false = the common clone fault: only the first frame of a long reply
+  float ecuV = 0;               // PID 42, 0 = not supported
+  float adapterV = 14.1f;
   bool maf = true, keyOn = true, engineOn = true, answers0902 = true;
   float rpm = 760, mph = 0, coolC = 88, iatC = 25, mapKpa = 32, tps = 15, load = 24, stft = 2, ltft = -3, fuel = 62;
   float mafGps = 2.6;
@@ -85,7 +89,7 @@ static std::string isoTp(const std::string &h) {  // CAN reply as the ELM327 pri
   snprintf(b, 8, "%03X\r", (unsigned)h.size() / 2);
   std::string o = b;
   size_t p = 0;
-  for (int k = 0; p < h.size(); k++) {
+  for (int k = 0; p < h.size() && (k == 0 || car.longReplies); k++) {
     size_t n = k ? 14 : 12;
     std::string part = h.substr(p, n);
     while (part.size() < n) part += "00";  // padding
@@ -119,7 +123,8 @@ static std::string pid(int p) {
     case 0x30: return hex({car.warmups});
     case 0x31: return hex({car.kmSince >> 8, car.kmSince});
     case 0x33: return hex({101});
-    case 0x40: return hex({0, 0, 0, 0});
+    case 0x40: return hex({car.ecuV ? 0x40 : 0, 0, 0, 0});
+    case 0x42: { int v = car.ecuV * 1000; return car.ecuV ? hex({v >> 8, v}) : ""; }
   }
   return "";
 }
@@ -130,7 +135,7 @@ static std::string codes(int svc, const std::vector<uint16_t> &v) {
 }
 static std::string elm327(std::string c) {
   if (c == "ATZ" || c == "ATI") return "ELM327 v1.5\r";
-  if (c == "ATRV") return car.engineOn ? "14.1V\r" : "12.4V\r";
+  if (c == "ATRV") { char b[12]; snprintf(b, 12, "%.1fV\r", car.engineOn ? car.adapterV : 12.4f); return b; }
   if (c == "ATDPN") return std::string("A") + car.proto + "\r";
   if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
   if (c.rfind("AT", 0) == 0) return "OK\r";
@@ -176,6 +181,36 @@ size_t BluetoothSerial::write(uint8_t c) {
   return 1;
 }
 
+// A finger that taps by itself while the firmware waits in a loop of its own.
+static uint32_t tapAt = 0;
+static int tapX, tapY, tapN = 1, tapThenX = -1, tapThenY;
+static int asks = 0;
+static const char *snapWhen = nullptr, *tapWhen = nullptr;  // tapWhen: start tapping when this text is drawn
+static bool snapped = false;
+static uint32_t snapNext = 0;
+static void saveShot(const char *name);
+static uint32_t releaseAt = 0;
+void simTick() {
+  if (snapWhen && millis() > snapNext) {
+    snapNext = millis() + 200;
+    if (tft.texts.size() && tft.texts.back().find(snapWhen) != std::string::npos) { snapped = true; snapWhen = nullptr; for (auto &t : tft.texts) if (t.find(" > ") != t.npos) ::printf("      %s\n", t.c_str()); saveShot("adapter-test"); }
+  }
+  static size_t seen = 0;
+  if (tft.texts.size() < seen) seen = 0;
+  for (; seen < tft.texts.size(); seen++) {
+    asks += tft.texts[seen] == "Which car is this?";
+    if (tapWhen && tft.texts[seen] == tapWhen) { tapWhen = nullptr; tapAt = millis() + 700; }
+  }
+  if (releaseAt && millis() >= releaseAt) { tft.touchX = -1; releaseAt = 0; }
+  if (millis() > 20u * 60 * 60 * 1000) { ::printf("FAIL  stuck: simulated time ran out\n"); exit(1); }
+  if (!tapAt || millis() < tapAt) return;
+  uint32_t since = millis() - tapAt;
+  int n = since / 500;
+  bool down = since % 500 < 60;
+  if (n < tapN) { tft.touchX = down ? tapX : -1; tft.touchY = tapY; }
+  else if (n == tapN && tapThenX >= 0) { tft.touchX = down ? tapThenX : -1; tft.touchY = tapThenY; }
+  else { tft.touchX = -1; tapAt = 0; tapN = 1; tapThenX = -1; }
+}
 // ------------------------------------------------------------------ test helpers
 static int failed = 0, passed = 0;
 static void check(bool ok, const std::string &what) { ::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str()); ok ? passed++ : failed++; }
@@ -199,15 +234,16 @@ static int gearShown() {
   tft = keep;
   return g;
 }
-static void tap(int x, int y) { tft.texts.clear(); run(300); tft.touchX = x; tft.touchY = y; run(60); tft.touchX = -1; run(300); }
+static void tap(int x, int y) { tft.texts.clear(); tft.touchX = -1; run(300); tft.touchX = x; tft.touchY = y; releaseAt = millis() + 60; run(400); }
 static void tab(int i) { tap(TABS[i].x + TABS[i].w / 2, 12); }
-static void shot(const char *name) {
+static void saveShot(const char *name) {
   std::string fn = std::string("out/") + name + ".ppm";
   FILE *f = fopen(fn.c_str(), "wb");
   fprintf(f, "P6 320 240 255\n");
   for (uint16_t c : tft.px) { uint8_t r[3] = {(uint8_t)((c >> 11) * 255 / 31), (uint8_t)((c >> 5 & 63) * 255 / 63), (uint8_t)((c & 31) * 255 / 31)}; fwrite(r, 1, 3, f); }
   fclose(f);
 }
+static void shot(const char *name) { saveShot(name); }
 static void drive(int gear, float mph, float gps) {
   car.mph = mph; car.mafGps = gps; car.engineOn = true;
   car.rpm = gear ? mph * car.spec->gears[gear - 1] * car.spec->finalDrive * car.spec->revsPerMile / 60 : 800;
@@ -218,7 +254,7 @@ static void boot() {
   page = PG_GAUGES;
   setup();
   car.log.clear();
-  run(20000);
+  run(40000);
 }
 
 int main() {
@@ -316,6 +352,33 @@ int main() {
   // ---- the car does not report a VIN (upstream would call it a Silverado)
   car.answers0902 = false; car.log.clear(); boot(); tab(PG_MORE); run(6000);
   check((profile == &PROF_ELEMENT) && detectedBy == "default" && !asked("221940"), "no VIN: still the Element, still no GM requests");
+  // ---- a clone that drops all but the first frame of long replies, on both cars
+  car.answers0902 = true; car.longReplies = false; car.proto = '7'; prefs.remove("cars"); car.adapterV = 17.0f; asks = 0;
+  tapWhen = "Another vehicle"; tapX = 100; tapY = CHOICE_BTN[0].y + 10; boot();
+  check(asks == 1 && !vin.length() && profile == &PROF_ELEMENT && detectedBy == "choice", "clone drops the VIN: asks which car, Element picked");
+  boot(); check(asks == 1 && detectedBy == "choice", "next start: remembered, not asked again");
+  tab(PG_LINK); run(2500); shot("link-no-vin");
+  tapAt = millis() + 25000; tapX = 160; tapY = 120; snapWhen = "Take a photo"; tap(160, ROW_VIN.y + 8); tapAt = 0;
+  check(snapped && sees("Vehicle"), "adapter test runs and returns to the LINK page");
+  check(fabsf(pids[P_VOLT].value - 17.0f) < 0.1f || !pids[P_VOLT].valid, "adapter reads 17.0 V"); run(3000);
+  tapWhen = "SAVE"; tapX = 40; tapY = 150; tapN = 6; tapThenX = 240; tapThenY = 210;
+  tap(160, ROW_BATTERY.y + 10); run(4000); shot("link-volts-fixed");
+  check(fabsf(pids[P_VOLT].value - 14.0f) < 0.1f, "corrected to 14.0 V (" + std::to_string(pids[P_VOLT].value) + ")");
+  car.stored = {0x0301, 0x0302, 0x0303, 0x0420, 0x0455}; tab(PG_CODES); tap(B3[0].x + 50, 218); run(3000); shot("codes-short");
+  check(codesShort && dtcCount == 2 && sees("Car has 5 codes"), "5 codes, clone passes on 2: says so");
+  car.stored.clear();
+  car.ecuV = 14.3f; car.vin = "1HGCP26309A000000"; car.spec = &SPEC_ACCORD_LX;
+  tapWhen = "Another vehicle"; tapX = 100; tapY = CHOICE_BTN[1].y + 10; boot(); run(3000);
+  check(asks == 2 && profile == &PROF_ACCORD_LX, "same clone in the Accord: a different car, asked once");
+  check(ecuVolts && fabsf(pids[P_VOLT].value - 14.3f) < 0.05f, "Accord reports voltage itself: used as is, no correction");
+  car.ecuV = 0; car.vin = "5J6YH18907L000000"; car.spec = &SPEC_ELEMENT; boot();
+  check(asks == 2 && profile == &PROF_ELEMENT, "back in the Element: known again");
+  car.longReplies = true; car.stored = {0x0420}; boot();
+  bool moved = true; for (int i = 0; i < histCount; i++) moved &= strcmp(hist[i].veh, "ELEM") != 0;
+  check(detectedBy == "VIN" && moved, "better adapter: VIN read, codes saved without it moved over");
+  car.stored.clear(); prefs.remove("vfac"); voltFactor = 1; car.adapterV = 14.1f;
+  prefs.remove("cars"); car.answers0902 = false; boot();
+  check(asks == 3 && profile == &PROF_ELEMENT && detectedBy == "default" && state == ST_RUN, "question ignored: carries on as the Element after 30 s");
   // ---- 29-bit CAN, no MAF sensor
   car.proto = '7'; car.maf = false; car.log.clear(); car.answers0902 = true; car.mapKpa = 55; drive(5, 60, 0); trip = Trip(); boot(); run(60000);
   check((profile == &PROF_ELEMENT) && !asked("0110") && trip.ready() && trip.mpg() > 15 && trip.mpg() < 60, "no MAF, 29-bit CAN: trip MPG from manifold pressure, MAF never asked for (" + std::to_string(trip.mpg()) + ")");

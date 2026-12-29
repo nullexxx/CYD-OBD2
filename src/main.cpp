@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.2"
+#define FW_VERSION "0.5.8-honda.3"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -452,7 +452,11 @@ static float rdRpm() { return elm.rpm(); }
 static float rdSpd() { return (float)elm.kph(); }
 static float rdEct() { return elm.engineCoolantTemp(); }
 static float rdIat() { return elm.intakeAirTemp(); }
-static float rdVolt() { return elm.batteryVoltage(); }
+// Battery: from the engine computer if it reports it (PID 42), else the adapter's own reading, which
+// cheap clones get wrong by volts, so that one can be corrected on the LINK page.
+static bool ecuVolts = false;       // set after connecting
+static float voltFactor = 1.0f;     // saved correction for the adapter's reading
+static float rdVolt() { return ecuVolts ? elm.ctrlModVoltage() : elm.batteryVoltage() * voltFactor; }
 static float rdLoad() { return elm.engineLoad(); }
 static float rdTps() { return elm.throttle(); }
 static float rdStft() { return elm.shortTermFuelTrimBank_1(); }
@@ -642,7 +646,9 @@ static void pollStep() {
     if (curPid == (haveMaf() ? P_MAF : P_MAP)) tripStep();
   } else if (s == ELM_NO_DATA) {
     timeoutsInRow = 0;
-    if (++p.fails >= 3) {
+    if (curPid == P_VOLT && ecuVolts) {  // listed but not answered: use the adapter's
+      ecuVolts = false;
+    } else if (++p.fails >= 3) {
       p.unsupported = true;
       p.retryAt = millis() + 60000;
       if (p.valid) p.dirty = true;
@@ -978,6 +984,7 @@ static bool codesError = false;
 static int milState = -1;  // -1 unknown, 0 off, 1 on
 static int milCount = 0;
 static String codesNote;
+static bool codesShort = false;  // the adapter did not pass on all of them
 
 // CODES page views
 enum CodesView { CV_CURRENT, CV_HISTORY, CV_DETAIL, CV_CONFIRM_CLEAR, CV_CONFIRM_ERASE };
@@ -1073,10 +1080,25 @@ static void histAdoptMisreadVin() {
   Serial.printf("History moved from misread VIN tag %s to %s\n", bad.c_str(), vehTag.c_str());
 }
 
+// Codes saved before the VIN could be read are filed under the profile's name: move them to the VIN.
+static void histAdoptNoVin() {
+  if (vin.length() != 17 || !isHonda()) return;
+  String oldKey = String("dv_") + profile->id;
+  uint16_t n = prefs.getUShort(oldKey.c_str(), 0);
+  if (!n) return;
+  for (int i = 0; i < histCount; i++)
+    if (strcmp(hist[i].veh, profile->id) == 0) strlcpy(hist[i].veh, vehTag.c_str(), sizeof(hist[i].veh));
+  String key = "dv_" + vehTag;
+  if (n > prefs.getUShort(key.c_str(), 0)) prefs.putUShort(key.c_str(), n);
+  prefs.remove(oldKey.c_str());
+  histSave();
+}
+
 static void histStartDrive() {
   vehTag = vin.length() == 17 ? vin.substring(9) : String(profile->id);
   if (driveCountedFor == vehTag) return;
   histAdoptMisreadVin();
+  histAdoptNoVin();
   String key = "dv_" + vehTag;
   prefs.putString(("vn_" + vehTag).c_str(), (vinYear ? String(vinYear) + " " : String("")) + profile->name);
   currentDrive = prefs.getUShort(key.c_str(), 0) + 1;
@@ -1322,13 +1344,59 @@ static int yearFromVin(char c) {
   return p ? 2010 + (p - L) : 0;
 }
 
+// Sends a command and returns the adapter's reply exactly as it came, one line per '\n' (ELMduino
+// tidies replies up, which hides what a misbehaving adapter really sent). Blocking.
+static String rawQuery(const char *cmd, uint32_t timeoutMs = 4000) {
+  while (SerialBT.available()) SerialBT.read();
+  SerialBT.print(cmd);
+  SerialBT.print('\r');
+  String out;
+  uint32_t t = millis();
+  while (millis() - t < timeoutMs && out.length() < 600) {
+    if (!SerialBT.available()) {
+      delay(1);
+      continue;
+    }
+    char c = SerialBT.read();
+    if (c == '>') break;
+    if (c == '\r' || c == '\n') {
+      if (out.length() && out[out.length() - 1] != '\n') out += '\n';
+    } else if (c >= ' ' && c < 127) {
+      out += c;
+    }
+  }
+  return out;
+}
+
+// VIN from a raw reply: "014" (length), "0:490201...", "1:...". Lines that are not whole bytes of hex
+// (the length, SEARCHING...) are skipped.
+static String vinFromRaw(const String &raw) {
+  String hex;
+  int st = 0;
+  while (st < (int)raw.length()) {
+    int e = raw.indexOf('\n', st);
+    if (e < 0) e = raw.length();
+    String line = raw.substring(st, e);
+    st = e + 1;
+    line.replace(" ", "");
+    if (line.length() > 2 && line[1] == ':') line = line.substring(2);
+    uint8_t b[64];
+    if (line.length() >= 4 && hexToBytes(line, b, sizeof(b)) > 0) hex += line;
+  }
+  return parseVin(hex.c_str());
+}
+
 // Pick the vehicle profile: from the VIN if the vehicle reports one, else the Element.
 static void detectVehicle(char protocolChar) {
   vin = "";
   vinYear = 0;
-  for (int i = 0; i < 2 && !vin.length(); i++)  // a clone adapter sometimes drops part of a long reply
-    if (elm.sendCommand_Blocking("0902") == ELM_SUCCESS) vin = parseVin(elm.payload);
-  Serial.printf("VIN reply '%s' -> '%s'\n", elm.payload, vin.c_str());
+  for (int i = 0; i < 2 && !vin.length(); i++) vin = vinFromRaw(rawQuery("0902"));
+  if (!vin.length() && protocolChar == '7') {  // ask the engine computer by its own address
+    rawQuery("ATSHDA10F1");
+    vin = vinFromRaw(rawQuery("0902"));
+    rawQuery("ATSHDB33F1");
+  }
+  Serial.printf("VIN '%s'\n", vin.c_str());
   if (vin.length() == 17) {
     detectedBy = "VIN";
     vinYear = yearFromVin(vin[9]);
@@ -1378,6 +1446,71 @@ static void readSupportedPids() {
   }
   Serial.printf("Supported PIDs known: %d, map %02X%02X%02X%02X %02X%02X%02X%02X\n", pidMapKnown, pidSup[0], pidSup[1],
                 pidSup[2], pidSup[3], pidSup[4], pidSup[5], pidSup[6], pidSup[7]);
+}
+
+// ---- No VIN (old car, or an adapter that can't pass on long replies): ask once which car this is and
+// remember the answer. A car is known again by the list of values its engine computer supports.
+struct KnownCar {
+  uint8_t map[12];
+  char id[5];
+};
+static const int KNOWN_MAX = 6;
+static const Profile *const CHOICES[4] = {&PROF_ELEMENT, &PROF_ACCORD_LX, &PROF_ACCORD_EX, &PROF_GENERIC};
+static const char *const CHOICE_TEXT[4] = {"Honda Element", "Honda Accord LX / LX-P", "Honda Accord EX / EX-L", "Another vehicle"};
+static const Btn CHOICE_BTN[4] = {{20, 58, 280, 36}, {20, 100, 280, 36}, {20, 142, 280, 36}, {20, 184, 280, 36}};
+
+// Waits for one of the buttons; returns its index, or -1 if nobody answers in time (0 = wait forever).
+static int waitForButton(const Btn *b, int n, uint32_t timeoutMs) {
+  uint32_t t = millis();
+  int x, y;
+  while (timeoutMs == 0 || millis() - t < timeoutMs) {
+    if (getTap(x, y))
+      for (int i = 0; i < n; i++)
+        if (hit(b[i], x, y)) return i;
+    delay(5);
+  }
+  return -1;
+}
+
+static void askWhichCar(uint32_t timeoutMs) {
+  tft.fillScreen(C_BG);
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Which car is this?", W / 2, 6, 4);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("It gave no VIN. Asked once per car.", W / 2, 34, 2);
+  for (int i = 0; i < 4; i++) drawButton(CHOICE_BTN[i], CHOICE_TEXT[i], C_TEXT);
+  int c = waitForButton(CHOICE_BTN, 4, timeoutMs);
+  if (c < 0) return;  // not answered: stay with the default and ask again next time
+  profile = CHOICES[c];
+  detectedBy = "choice";
+  if (!pidMapKnown) return;
+  KnownCar known[KNOWN_MAX];
+  int n = prefs.getBytes("cars", known, sizeof(known)) / sizeof(KnownCar);
+  int at = 0;
+  while (at < n && memcmp(known[at].map, pidSup, sizeof(pidSup)) != 0) at++;
+  if (at == KNOWN_MAX) {  // full: forget the oldest
+    memmove(known, known + 1, sizeof(KnownCar) * (KNOWN_MAX - 1));
+    at = n = KNOWN_MAX - 1;
+  }
+  memcpy(known[at].map, pidSup, sizeof(pidSup));
+  strlcpy(known[at].id, profile->id, sizeof(known[at].id));
+  prefs.putBytes("cars", known, sizeof(KnownCar) * (at == n ? n + 1 : n));
+}
+
+static void identifyWithoutVin() {
+  if (vin.length() || !pidMapKnown || !isCan) return;
+  KnownCar known[KNOWN_MAX];
+  int n = prefs.getBytes("cars", known, sizeof(known)) / sizeof(KnownCar);
+  for (int i = 0; i < n; i++)
+    if (memcmp(known[i].map, pidSup, sizeof(pidSup)) == 0)
+      for (const Profile *p : CHOICES)
+        if (strcmp(p->id, known[i].id) == 0) {
+          profile = p;
+          detectedBy = "choice";
+          return;
+        }
+  askWhichCar(30000);
 }
 
 // Ford diesels by the VIN's engine code (8th character) and model year.
@@ -1478,7 +1611,7 @@ static void readCodes(bool show = true) {
   dtcCount = 0;
   milState = -1;
   milCount = 0;
-  codesError = false;
+  codesError = codesShort = false;
   codesNote = "";
   bool pendingReadOk = false;
 
@@ -1520,8 +1653,14 @@ static void readCodes(bool show = true) {
   }
 
   if (!codesError) {
-    bool anyStored = false;
-    for (int i = 0; i < dtcCount; i++) anyStored |= !dtcs[i].pending;
+    int nStored = 0;
+    for (int i = 0; i < dtcCount; i++) nStored += !dtcs[i].pending;
+    bool anyStored = nStored > 0;
+    if (nStored < milCount) {  // some clone adapters pass on only the first two codes
+      codesNote = String("Car has ") + milCount + " codes, adapter only passed on " + nStored + ".";
+      codesShort = true;
+      pendingReadOk = false;  // so don't mark the missing ones as gone
+    }
     FreezeFrame ff;
     char ffCode[6] = "";
     bool haveFf = anyStored && readFreezeFrame(ff, ffCode);
@@ -1551,7 +1690,7 @@ static void clearCodes() {
     histMarkCleared();  // the history keeps them, marked as cleared
     delay(500);
     readCodes();        // show what is left
-    codesNote = "Codes cleared. History keeps a record.";
+    if (!codesShort) codesNote = "Codes cleared. History keeps a record.";
   } else {
     codesRead = true;
     codesError = true;
@@ -1647,11 +1786,11 @@ static void drawCodesCurrent() {
     tft.setTextDatum(TL_DATUM);
     y += 22;
     if (codesNote.length()) {
-      tft.setTextColor(codesError ? C_WARN : C_GOOD, C_BG);
+      tft.setTextColor(codesError || codesShort ? C_WARN : C_GOOD, C_BG);
       drawFit(codesNote, 8, y, 2, W - 16);
       y += 20;
     }
-    if (dtcCount == 0 && !codesError) {
+    if (dtcCount == 0 && !codesError && !codesShort) {
       tft.setTextColor(C_GOOD, C_BG);
       tft.drawString("No trouble codes", W / 2 - tft.textWidth("No trouble codes", 4) / 2, y + 20, 4);
     } else if (dtcCount) {
@@ -1957,6 +2096,7 @@ static void readReadiness() {
 static const Btn BTN_RECONNECT = {4, 200, 100, 36};
 static const Btn BTN_NEWADAPTER = {110, 200, 100, 36};
 static const Btn BTN_TOUCHCAL = {216, 200, 100, 36};
+static const Btn ROW_VEHICLE = {0, TAB_H, W, 24}, ROW_VIN = {0, TAB_H + 24, W, 20}, ROW_BATTERY = {0, TAB_H + 142, W, 28};
 
 static void drawLinkRow(int row, const char *label, const String &value, uint16_t color = C_TEXT) {
   int y = TAB_H + 4 + row * 20;
@@ -1978,14 +2118,74 @@ static void updateLinkDynamic() {
   drawLinkRow(5, "Status", st, c);
   drawLinkRow(6, "Readings/sec", String(readingsPerSec, 1));
   const Pid &v = pids[P_VOLT];
-  drawLinkRow(7, "Battery", v.valid ? String(v.value, 1) + " V" : String("--"));
+  drawLinkRow(7, "Battery", v.valid ? String(v.value, 1) + (ecuVolts ? " V (from the car)" : " V (adapter, tap to fix)") : String("--"));
+}
+
+// What the adapter really answers, to photograph when something is not read properly.
+static void adapterTest() {
+  finishPending();
+  tft.fillScreen(C_BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Adapter test", 4, 2, 2);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("shows part of the VIN if it works", 110, 6, 1);
+  static const char *const CMDS[] = {"ATI", "AT@1", "ATRV", "ATCFC1", "0142", "0900", "0902", "0904", "ATSHDA10F1", "0902", "ATSHDB33F1"};
+  int y = 20;
+  for (const char *c : CMDS) {
+    if (!isCan && c[2] == 'S') continue;
+    String a = rawQuery(c);
+    a.replace("\n", " | ");
+    String line = String(c) + " > " + (a.length() ? a : String("(nothing)"));
+    tft.setTextColor(C_TEXT, C_BG);
+    for (int k = 0; k < 4 && line.length() && y < 222; k++) {  // 52 characters fit on a line
+      tft.drawString(line.substring(0, 52), 4, y, 1);
+      line = line.length() > 52 ? String("    ") + line.substring(52) : String("");
+      y += 9;
+    }
+    y += 2;
+  }
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Take a photo, then tap to go back.", 4, 228, 1);
+  int tx, ty;
+  while (!getTap(tx, ty)) delay(5);
+}
+
+// The adapter's voltage reading is off: set it to what a multimeter shows on the battery.
+static void adjustVolts() {
+  finishPending();
+  float raw = pids[P_VOLT].value / voltFactor, shown = pids[P_VOLT].value;
+  static const Btn B[6] = {{4, 130, 74, 40}, {83, 130, 74, 40}, {163, 130, 74, 40}, {242, 130, 74, 40}, {4, 192, 152, 40}, {164, 192, 152, 40}};
+  static const char *const T[6] = {"-0.5", "-0.1", "+0.1", "+0.5", "CANCEL", "SAVE"};
+  static const float STEP[4] = {-0.5f, -0.1f, 0.1f, 0.5f};
+  tft.fillScreen(C_BG);
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Correct the battery reading", W / 2, 6, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("Set it to what a multimeter shows", W / 2, 36, 2);
+  tft.drawString("on the battery right now.", W / 2, 52, 2);
+  for (int i = 0; i < 6; i++) drawButton(B[i], T[i], i == 5 ? C_GOOD : i == 4 ? C_LABEL : C_TEXT);
+  while (true) {
+    tft.setTextDatum(TC_DATUM);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.setTextPadding(200);
+    tft.drawString(String(shown, 1) + " V", W / 2, 88, 4);
+    tft.setTextPadding(0);
+    int i = waitForButton(B, 6, 0);
+    if (i == 4) return;
+    if (i == 5) break;
+    shown = constrain(shown + STEP[i], 9.0f, 18.0f);
+  }
+  voltFactor = constrain(shown / raw, 0.5f, 1.5f);
+  prefs.putUShort("vfac", lroundf(voltFactor * 10000));
 }
 
 static void drawLinkPage() {
   tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
-  String veh = (vinYear ? String(vinYear) + " " : String("")) + profile->name + " (by " + detectedBy + ")";
+  String veh = (vinYear ? String(vinYear) + " " : String("")) + profile->name + (vin.length() ? " (by VIN)" : " (tap to change)");
   drawLinkRow(0, "Vehicle", veh);
-  drawLinkRow(1, "VIN", vin.length() ? vin : String("not reported"));
+  drawLinkRow(1, "VIN", vin.length() ? vin : String("not reported (tap to test)"));
   drawLinkRow(2, "Adapter", (adapterName.length() ? adapterName : String("(no name)")) + "  " + macToString(adapterMac));
   drawLinkRow(3, "ELM version", elmVersion);
   drawLinkRow(4, "Protocol", protoText);
@@ -2213,7 +2413,9 @@ static void tryInit() {
   detectVehicle(pc);
   showMessage("Talking to the vehicle", "Checking what it reports...", profile->name);
   readSupportedPids();
+  identifyWithoutVin();
   detectDiesel();
+  ecuVolts = pidMapKnown && pidSupported(0x42);
   histStartDrive();
   // Check for codes once per connection, so the history builds up without tapping READ.
   showMessage("Talking to the vehicle", "Checking for trouble codes...", profile->name);
@@ -2751,6 +2953,20 @@ static void handleTap(int x, int y) {
     } else if (hit(BTN_NEWADAPTER, x, y)) {
       finishPending();
       enterPick();
+    } else if (hit(ROW_VEHICLE, x, y) && !vin.length()) {
+      finishPending();
+      askWhichCar(30000);
+      histStartDrive();
+      resetPids();
+      drawPage();
+    } else if (hit(ROW_VIN, x, y)) {
+      adapterTest();
+      lastEcuOk = millis();
+      drawPage();
+    } else if (hit(ROW_BATTERY, x, y) && !ecuVolts && pids[P_VOLT].valid) {
+      adjustVolts();
+      pids[P_VOLT].valid = false;
+      drawPage();
     } else if (hit(BTN_TOUCHCAL, x, y)) {
       calibrateTouch();
       drawPage();
@@ -2786,6 +3002,7 @@ void setup() {
   prefs.remove("dim");  // old night-brightness setting (removed in 0.5.6)
   invertColours = prefs.getBool("inv", false);
   flipped = prefs.getBool("flip", false);
+  voltFactor = prefs.getUShort("vfac", 10000) / 10000.0f;
   applyDisplay();
   setBacklight();
   histLoad();
