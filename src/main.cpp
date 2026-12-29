@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.12"
+#define FW_VERSION "0.5.8-honda.13"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -1705,11 +1705,15 @@ static void detectVehicle(char protocolChar) {
     if (vin.length() || !isCan) continue;
     uint8_t b[64];
     int n = longReply("0902", engAddr, b, sizeof(b));
-    if (n < 20 && i == 0 && engAddr == 0x10) {
+    if (n < 20 && i == 0 && engAddr == 0x10 && can29()) {
       // Learning found nothing (an adapter that ignores ATH1): Hondas answer the engine on
-      // 0E or 11 — try those before giving up on the VIN
+      // 0E or 11 — try those before giving up on the VIN. Keep whichever answered: the
+      // code reads use it too, or they would keep going to the wrong address.
       const uint8_t alts[2] = {0x0E, 0x11};
-      for (int k = 0; k < 2 && n < 20; k++) n = longReply("0902", alts[k], b, sizeof(b));
+      for (int k = 0; k < 2 && n < 20; k++) {
+        n = longReply("0902", alts[k], b, sizeof(b));
+        if (n >= 20) engAddr = alts[k];
+      }
     }
     if (n >= 20) vin = vinFromBytes(b, n);
     // Even a reply cut off after the first piece holds the first three characters: the maker.

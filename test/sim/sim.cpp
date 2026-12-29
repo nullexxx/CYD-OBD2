@@ -688,6 +688,14 @@ int main() {
   check(alertState == 1, "coolant over 230 F: overheat alert up");
   car.coolC = 88; run(4000);
   check(alertState == 0, "coolant back to normal: overheat alert clears");
+  // The latch sets at >= 230 and clears below 225. Between those two, it holds. So to test
+  // the hold, first set the latch (coolant >= 230), then drop to 226 and verify it stays on.
+  car.coolC = 115; run(20000);  // 230 F: latch sets
+  check(alertState == 1, "coolant at 230 F: the alert sets");
+  car.coolC = 108; run(20000);  // 226 F: above the 225 clear mark, so no flapping
+  check(alertState == 1, "coolant at 226 F: the alert holds (it clears only below 225)");
+  car.coolC = 88; run(20000);
+  check(alertState == 0, "coolant below 225: the alert clears");
   car.ecuV = 11.5f; drive(3, 60, 20); boot();
   check(alertState == 2, "the car reports 11.5 V with the engine running: charging alert up");
   car.ecuV = 14.4f; run(4000);
@@ -768,7 +776,13 @@ int main() {
   car.ignoreAth1 = true; car.bcastNoVin = true; car.engAt = 0x0E; engAddr = 0x10;
   car.header = "DB33F1"; car.showHeaders = false;
   boot(); run(8000);
-  check(engAddr == 0x10 && vin.length() == 17, "a clone that ignores ATH1: no learning, but the VIN fallback finds the car");
+  check(engAddr == 0x0E && vin.length() == 17, "a clone that ignores ATH1: no learning, but the VIN fallback finds the car and remembers the address");
+  car.ignoreAth1 = false; car.bcastNoVin = false;
+  // the address a fallback read found must serve the rest of the by-hand reads too
+  car.ignoreAth1 = true; car.bcastNoVin = true; car.engAt = 0x0E; engAddr = 0x10;
+  car.header = "DB33F1"; car.showHeaders = false;
+  boot(); run(8000);
+  check(engAddr == 0x0E, "a fallback-found address sticks for the code reads too");
   car.ignoreAth1 = false; car.bcastNoVin = false;
   // a raw-frame header format the parser must also cope with (DLC, ISO-TP byte, padding)
   car.hdrPadded = true; car.engAt = 0x0E; engAddr = 0x10;
