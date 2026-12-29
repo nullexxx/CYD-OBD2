@@ -79,7 +79,12 @@ struct Car {
   bool twoModules = false;      // engine and transmission computer each answer PID 01
   bool badMon = false;          // PID 01 answered with a reply that parses as nothing
   bool showHeaders = false;     // ATH1 on: replies carry their CAN id (as the real ELM327 does)
-  bool eng10 = false;           // engine replies come from 0x10 (the usual guess) instead of 0x0E
+  int engAt = 0x0E;             // the engine's 29-bit address (0E on the Element's captures, 11 on the Accord's)
+  bool trans0100 = false;       // the transmission computer answers the broadcast 0100 as well
+  bool transFirst = false;      // ...and its reply comes first
+  bool hdrPadded = false;       // headers-on replies print the raw frame (DLC, ISO-TP byte, padding)
+  bool ignoreAth1 = false;      // a clone that accepts ATH1 but never shows headers
+  bool bcastNoVin = false;      // the car does not answer 0902 on the broadcast address
   int wrongDpn = 0;
   bool whole = false;           // internal: hand back the reply unsplit
   bool hideV = false;           // answers PID 42 but does not list it
@@ -192,7 +197,7 @@ static std::string elm327(std::string c) {
   if (c == "ATCAF0" || c == "ATCAF1") { car.caf = c.back() == '1'; return "OK\r"; }
   if (c == "ATDPN") return std::string("A") + (car.pinned ? car.pinned : car.proto) + "\r";
   if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
-  if (c == "ATH1") { car.showHeaders = true; return "OK\r"; }
+  if (c == "ATH1") { car.showHeaders = !car.ignoreAth1; return "OK\r"; }
   if (c == "ATH0") { car.showHeaders = false; return "OK\r"; }
   if (c.rfind("ATTP", 0) == 0 || c.rfind("ATSP", 0) == 0) {  // pin a protocol, or set auto and search
     if (c == "ATSPA0") car.autoSearches++;
@@ -223,6 +228,11 @@ static std::string elm327(std::string c) {
                                        // engine's light must not be lost behind the first reply
       return hex({0x41, 0x01, 0x00, 0x07, 0x65, 0x65}) + "\r" +
              hex({0x41, 0x01, (int)car.stored.size() | (car.stored.empty() ? 0 : 0x80), 0x07, 0x65, 0x65}) + "\r";
+    if (p == 0x00 && car.trans0100) {  // the transmission computer answers the broadcast too,
+      std::string e = isoTp(hex({0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13}));  // in either order: the
+      std::string t = isoTp(hex({0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13}));  // learner must take the
+      return car.transFirst ? t + e : e + t;                             // engine's, not the trans'
+    }
     std::string d = pid(p);
     return d.empty() ? "NO DATA\r" : isoTp(hex({0x41, p}) + d);
   }
@@ -239,9 +249,18 @@ static std::string elm327(std::string c) {
     car.stored.clear(); car.pending.clear(); car.ff = 0; car.rdyD = 0x65; car.kmSince = car.warmups = 0;
     return "44\r";
   }
-  if (c == "0902" && car.answers0902) { std::string h = "490201"; for (char k : car.vin) h += hex({k}); return isoTp(h); }
-  if (c == "0100" && car.eng10 && (car.header == "DB33F1" || car.header == "DA10F1"))  // engine at 0x10
-    return isoTp(hex({0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13}));
+  if (c == "0902" && car.answers0902) {
+    // Only the engine answers for the VIN, on the broadcast or on its own address: a by-hand
+    // read pinned to some other address gets nothing, the way the real car behaves
+    bool bcast = car.header == "DB33F1" || car.header == "7DF";
+    std::string direct = (car.proto == '7' || car.proto == '9') ? "DA" + hex({car.engAt}) + "F1" : std::string("7E0");
+    if ((bcast && !car.bcastNoVin) || car.header == direct) {
+      std::string h = "490201";
+      for (char k : car.vin) h += hex({k});
+      return isoTp(h);
+    }
+    return "NO DATA\r";
+  }
   return "NO DATA\r";
 }
 size_t BluetoothSerial::write(uint8_t c) {
@@ -253,27 +272,44 @@ size_t BluetoothSerial::write(uint8_t c) {
   // learn which physical address the engine answers on (the Element's is 0E, not the
   // usual 0x10 guess).
   if (car.showHeaders) {
-    // A real ELM327 with headers on prints the CAN id of every message it passes on. The
-    // engine answers broadcast requests from its own physical address (0E on the Element's
-    // captures, 11 on the Accord's), so with the headers on a broadcast 0100 shows
-    // "31 18DA0EF1" — that is how the firmware learns the address. The sim mirrors that:
-    // DB33F1 -> the engine's address, DA<target>F1 -> that target.
-    std::string id;
-    int tgt = -1;
-    if (car.header == "DB33F1") tgt = car.eng10 ? 0x10 : 0x0E;
-    else if (car.header.size() == 6 && car.header.compare(0, 2, "DA") == 0) tgt = std::stoi(car.header.substr(2, 2), nullptr, 16);
-    if (tgt >= 0 && r.size() > 2) {
-      char h[24];
-      snprintf(h, sizeof(h), "31 18DA%02XF1 ", tgt);
-      id = h;
-    }
+    // A real ELM327 with headers on prints every message it passes on as its 4-byte CAN id,
+    // a length byte, then the bytes. A reply to the broadcast 0100 names the module that
+    // answered in the id's LAST byte — 18 DA F1 <ECU> — which is how the firmware learns
+    // where the engine lives (0E on the Element's captures, 11 on the Accord's; the
+    // transmission answers too on some cars). Only hex replies get an id: OK, NO DATA and
+    // friends are not CAN frames. hdrPadded prints the raw frame instead (DLC 8, the ISO-TP
+    // start byte and padding), because adapters differ in what exactly they print and the
+    // parser must cope with both.
     std::string out;
+    int li = 0;
     size_t p = 0;
-    while (p < r.size()) {  // chunk the reply the way the adapter prints it (7 bytes per line)
-      size_t n = std::min<size_t>(7, r.size() - p);
-      out += id + r.substr(p, n) + "\r";
-      p += n;
-      id = "";
+    while (p < r.size()) {
+      size_t e = r.find('\r', p);
+      if (e == r.npos) e = r.size();
+      std::string line = r.substr(p, e - p);
+      p = e + 1;
+      bool hexish = line.size() >= 4 && !(line.size() & 1);
+      for (char ch : line)
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F'))) { hexish = false; break; }
+      int ecu = -1;
+      if (hexish) {
+        if (car.header == "DB33F1")
+          ecu = car.trans0100 ? (li == (car.transFirst ? 0 : 1) ? 0x1D : car.engAt) : car.engAt;
+        else if (car.header.size() == 6 && car.header.compare(0, 2, "DA") == 0)
+          ecu = std::stoi(car.header.substr(2, 2), nullptr, 16);
+      }
+      if (ecu >= 0) {
+        char id[16];
+        snprintf(id, sizeof(id), "18DAF1%02X", ecu);
+        if (car.hdrPadded) out += std::string(id) + "0806" + line + "55";
+        else {
+          char lb[4];
+          snprintf(lb, sizeof(lb), "%02X", (unsigned)line.size() / 2);
+          out += std::string(id) + lb + line;
+        }
+        out += "\r";
+        li++;
+      } else out += line + "\r";
     }
     r = out;
   }
@@ -687,11 +723,13 @@ int main() {
   check(codeAlert == 2, "a code setting mid-drive tints the CODES tab (MIL + count)");
   car.stored.clear();
 
-  // a monitor reply that parses as nothing: at most one more try, never a request flood
-  car.badMon = true; car.log.clear(); run(30000);
+  // a monitor reply that parses as nothing: the next check is still a minute away (taken
+  // when the query goes out), so exactly one poll in this window — the old logic re-asked
+  // every cycle and starved the gauges
+  car.badMon = true; car.log.clear(); nextMonAt = millis(); run(30000);
   int monPolls = 0;
   for (auto &l : car.log) if (l == "0101") monPolls++;
-  check(monPolls <= 2 && pids[P_RPM].valid, "a malformed monitor reply cannot starve the gauges");
+  check(monPolls == 1 && pids[P_RPM].valid, "a malformed monitor reply cannot starve the gauges");
   car.badMon = false;
 
   // two computers answering PID 01: a light on the engine must not be lost behind the
@@ -703,13 +741,41 @@ int main() {
   car.twoModules = false; car.stored.clear();
 
   // the engine's 29-bit physical address is learned from a broadcast reply with the
-  // headers on: the Element's is 0E, not the usual 0x10 guess
-  car.proto = '7'; prefs.remove("proto"); boot(); run(5000);
+  // headers on: the Element's is 0E, not the usual 0x10 guess. The learned address must
+  // also serve the by-hand reads, and a wrong one must get nothing.
+  car.proto = '7'; prefs.remove("proto");
+  car.engAt = 0x0E; car.trans0100 = false; car.hdrPadded = false; car.ignoreAth1 = false; car.bcastNoVin = false;
+  car.header = "DB33F1"; car.showHeaders = false; engAddr = 0x10;
+  boot(); run(5000);
   check(engAddr == 0x0E, "the engine's address is learned as 0E, not the 0x10 guess");
-  car.eng10 = true;  // a car whose engine does answer on 0x10: learning must follow the car
-  car.showHeaders = false; car.header = "DB33F1"; engAddr = 0x10; boot(); run(15000);
-  check(engAddr == 0x10, "a car whose engine answers on 0x10: the address is learned as 10");
-  car.eng10 = false;
+  uint8_t lb[64];
+  check(longReply("0902", engAddr, lb, sizeof(lb)) >= 20, "the learned address serves the by-hand VIN read");
+  check(longReply("0902", 0x3E, lb, sizeof(lb)) == 0, "a by-hand read pinned to a wrong address gets nothing");
+  car.header = "DB33F1";
+  // the Accord: the engine answers on 11 and the transmission on 1D answers the broadcast
+  // too, in either order — the learner must skip the transmission and take the engine
+  car.engAt = 0x11; car.trans0100 = true;
+  for (int order = 0; order < 2; order++) {
+    car.transFirst = order == 0;
+    engAddr = 0x10; car.header = "DB33F1"; car.showHeaders = false;
+    boot(); run(5000);
+    check(engAddr == 0x11, order ? "1D then 11: the transmission is skipped, the engine learned"
+                                 : "11 then 1D: the engine learned, the transmission skipped");
+  }
+  car.trans0100 = false; car.transFirst = false;
+  // an adapter that ignores ATH1: nothing is learned, the 0x10 fallback stands, and the
+  // VIN fallback (0E, then 11) still finds the car
+  car.ignoreAth1 = true; car.bcastNoVin = true; car.engAt = 0x0E; engAddr = 0x10;
+  car.header = "DB33F1"; car.showHeaders = false;
+  boot(); run(8000);
+  check(engAddr == 0x10 && vin.length() == 17, "a clone that ignores ATH1: no learning, but the VIN fallback finds the car");
+  car.ignoreAth1 = false; car.bcastNoVin = false;
+  // a raw-frame header format the parser must also cope with (DLC, ISO-TP byte, padding)
+  car.hdrPadded = true; car.engAt = 0x0E; engAddr = 0x10;
+  car.header = "DB33F1"; car.showHeaders = false;
+  boot(); run(5000);
+  check(engAddr == 0x0E, "the learner copes with raw-frame headers too (DLC + ISO-TP + padding)");
+  car.hdrPadded = false;
 
   // the alert strip must not clip the buttons when there is no alert
   car.coolC = 88; car.ecuV = 0; tab(PG_LINK); run(3000);

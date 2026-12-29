@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.11"
+#define FW_VERSION "0.5.8-honda.12"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -505,7 +505,7 @@ static float rdMon() {
       mil |= (b[i + 2] & 0x80) ? 1 : 0;
       count += b[i + 2] & 0x7F;
       lines++;
-      i += 3;
+      i += 6;  // the whole reply: a status byte that happens to read 41 01 is not another reply
     } else i++;
   }
   return lines ? (mil ? 1000 + count : (float)count) : -1;
@@ -652,8 +652,10 @@ extern const Tile TILES[6];  // defined with the gauges page
 static void drawSimpleTile(const Tile &tile, PidId id, int decimals, uint16_t color);
 
 // ------------------------------------------------------------------ alerts: overheating, charging
-// Coolant at or over 230 F, or car voltage under 11.8 V for 15 s with the engine
-// running: a blinking red bar along the bottom edge of whatever page is showing
+// Coolant at or over 230 F (clearing only below 225, so a reading hovering at the
+// threshold cannot flap the alert and repaint the whole page every second), or car
+// voltage under 11.8 V for 15 s with the engine running: a blinking red bar along the
+// bottom edge of whatever page is showing
 // (the CODES tab tints itself instead, and the page is already the story there).
 // The GAUGES tiles colour themselves (coolant red at 230+, battery red under
 // 11.8), so the bar only has to say "something is up". Hondas drop charging
@@ -666,9 +668,12 @@ static bool alertBarShown = false;  // the strip is on screen right now
 static void drawPage();
 static void alertStep() {
   static uint32_t lowVoltSince = 0;
+  static bool hotLatch = false;
   if (millis() < nextAlertAt) return;
   nextAlertAt = millis() + 1000;
-  bool hot = pids[P_ECT].valid && pids[P_ECT].value >= 230;
+  if (pids[P_ECT].valid && pids[P_ECT].value >= 230) hotLatch = true;
+  else if (!pids[P_ECT].valid || pids[P_ECT].value < 225) hotLatch = false;
+  bool hot = hotLatch;
   bool low = ecuVolts && pids[P_VOLT].valid && pids[P_VOLT].value < 11.8f && pids[P_RPM].valid && pids[P_RPM].value > 300;
   if (low) {
     if (!lowVoltSince) lowVoltSince = millis();
@@ -1451,30 +1456,37 @@ static bool can29() { return protoText.indexOf("29 bit") >= 0; }
 
 // Which 29-bit physical address the engine answers on (Honda 29-bit addresses: 0E on the
 // Element's captures, 11 on the Accord's; 0x10 is the usual guess and is wrong on both).
-// Learned from a normal broadcast 0100 with the headers on: the adapter prints the id of
-// each reply it passes on, and a 29-bit physical reply (id & 0x7FF != 0x7DF) names the
-// module. Remembered for the session; 0x10 is the fallback.
+// Learned from a normal broadcast 0100 with the headers on: the adapter prints each reply
+// as its 4-byte id, a length byte, then the bytes, and the reply's id 18 DA F1 <ECU> names
+// the module that answered. Re-learned at every power-up (the other car may answer
+// elsewhere); 0x10 stands when an adapter ignores ATH1.
 static uint8_t engAddr = 0x10;
 static void learnEngAddr() {
-  if (engAddr != 0x10 || !isCan || !can29()) return;
+  engAddr = 0x10;
+  if (!isCan || !can29()) return;
   // rawQuery, not the ELMduino layer: its payload parser strips the CAN header, and the
   // header is exactly what we are looking for.
   rawQuery("ATH1");
   String r = rawQuery("0100");
-  rawQuery("ATH0");
+  for (int t = 0; t < 2; t++) {  // headers must go back off: strict parsers choke on them
+    if (rawQuery("ATH0").indexOf("OK") >= 0) break;
+  }
   uint8_t b[64];
   int n = payloadBytes(r.c_str(), b, sizeof(b));
-  for (int i = 0; i + 4 < n; i++) {
-    // ELM327 header bytes: 4-byte physical header ("31 " + id) or 3-byte ("22 " + id + len)
-    if (b[i] == 0x31 || b[i] == 0x22) {
-      uint32_t id = ((uint32_t)b[i + 1] << 24) | ((uint32_t)b[i + 2] << 16) | ((uint32_t)b[i + 3] << 8) | b[i + 4];
-      uint8_t src = (id >> 8) & 0xFF;  // 29-bit physical id 0x18DA<ECU>F1: the ECU is the 3rd byte
-      if (src >= 0x01 && src <= 0x3F) {
-        engAddr = src;
-        Serial.printf("Engine replies on 29-bit address %02X\n", engAddr);
-        break;
-      }
-    }
+  for (int i = 0; i + 6 < n; i++) {
+    if (b[i] != 0x18 || b[i + 1] != 0xDA || b[i + 2] != 0xF1) continue;
+    uint8_t src = b[i + 3];  // the reply id is 18 DA F1 <ECU>: the answering module is last
+    if (src == 0x1D || src == 0x1E || src < 0x01 || src > 0x3F) continue;  // not the engine
+    // Confirm it is the 0100 reply: 41 00 a few bytes on. Adapters differ in what sits
+    // between (frame length, the ISO-TP start byte, padding), so scan a small window
+    // instead of fixed offsets.
+    bool ok = false;
+    for (int k = i + 4; k + 1 < n && k <= i + 7; k++)
+      if (b[k] == 0x41 && b[k + 1] == 0x00) { ok = true; break; }
+    if (!ok) continue;
+    engAddr = src;
+    Serial.printf("Engine replies on 29-bit address %02X\n", engAddr);
+    break;
   }
 }
 
@@ -1693,6 +1705,12 @@ static void detectVehicle(char protocolChar) {
     if (vin.length() || !isCan) continue;
     uint8_t b[64];
     int n = longReply("0902", engAddr, b, sizeof(b));
+    if (n < 20 && i == 0 && engAddr == 0x10) {
+      // Learning found nothing (an adapter that ignores ATH1): Hondas answer the engine on
+      // 0E or 11 — try those before giving up on the VIN
+      const uint8_t alts[2] = {0x0E, 0x11};
+      for (int k = 0; k < 2 && n < 20; k++) n = longReply("0902", alts[k], b, sizeof(b));
+    }
     if (n >= 20) vin = vinFromBytes(b, n);
     // Even a reply cut off after the first piece holds the first three characters: the maker.
     int at = raw.indexOf("490201");
@@ -1934,7 +1952,7 @@ static void readCodes(bool show = true) {
         if (milState < 0) milState = 0;
         if (b[i + 2] & 0x80) milState = 1;
         milCount += b[i + 2] & 0x7F;
-        i += 3;
+        i += 6;  // the whole reply (see rdMon)
       } else i++;
     }
   } else if (s == ELM_UNABLE_TO_CONNECT) {
