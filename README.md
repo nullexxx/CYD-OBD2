@@ -1,34 +1,46 @@
-# Element OBD
+# Honda OBD
 
-[CYD-OBD2](https://github.com/Grey-Lancaster/CYD-OBD2) by Grey-Lancaster, tailored to a **2007 Honda Element SC
-with the 5-speed manual**. OBD-II gauges and a trouble-code reader on a 2.8" "Cheap Yellow Display"
-(ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter.
+[CYD-OBD2](https://github.com/Grey-Lancaster/CYD-OBD2) by Grey-Lancaster, tailored to two cars: a **2007 Honda
+Element SC (5-speed manual)** and a **2009 Honda Accord (automatic)**. OBD-II gauges and a trouble-code reader on a
+2.8" "Cheap Yellow Display" (ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter. It reads the VIN and
+sets itself up for the car it is plugged into.
 
-> **Status:** tested against a simulated adapter and car (`test/sim`), **not yet in a real Element**.
+> **Status:** tested against a simulated adapter and cars (`test/sim`), **not yet in a real one**.
 
 | | |
 |---|---|
-| ![Gauges with estimated gear](docs/img/element-gauges.png) | ![Fuel economy](docs/img/element-more.png) |
-| ![Readiness monitors](docs/img/element-ready.png) | ![Trouble code with a first thing to check](docs/img/element-code.png) |
+| ![Gauges with estimated gear](docs/img/element-gauges.png) | ![Element: fuel economy](docs/img/element-more.png) |
+| ![Accord: fuel economy and transmission fluid](docs/img/accord-more.png) | ![Readiness monitors](docs/img/element-ready.png) |
 
 (Pictures drawn by the simulator.)
 
 ## What is different from CYD-OBD2
 
-- **Knows the Element.** Recognised by its VIN (`5J6YH...`). If the car reports no VIN it is still treated as the
-  Element; upstream takes any CAN car without a VIN for a Silverado and sends it GM transmission requests.
-- **Gear display**, worked out from RPM and speed with Honda's published ratios (3.533 / 2.042 / 1.355 / 1.028 /
-  0.825, final drive 4.765) and the SC's P225/55R18 tyres. Shows "-" with the clutch in, stopped or below 1000 rpm.
-  Other tyre size: change `EL_TYRE_REVS_PER_MILE` in `src/element.h`.
-- **RPM bar** to 7000, amber from 6000, red from the 6500 redline.
-- **MORE:** current and trip MPG instead of the V8 / GM-only tiles. Estimated from the airflow sensor, or from
-  manifold pressure if the car reports no airflow. Check it against a fill-up before trusting it.
+| | Element SC 5MT | Accord LX / LX-P | Accord EX / EX-L, 4-cyl coupe | Accord V6 |
+|---|---|---|---|---|
+| VIN starts | `5J6YH` | `1HGCP263`, `264` | `1HGCP267`, `268`, `1HGCS12` | `1HGCP36`, `1HGCS22` |
+| Gears | manual | automatic | automatic | automatic |
+| Redline | 6500 | 6800 | 7100 | 6800 |
+| Tyres assumed | 225/55R18 | 215/60R16 | 225/50R17 | 225/50R17 |
+
+- **Gear display**, worked out from RPM and speed with Honda's published ratios. "-" means no gear matches: clutch in,
+  stopped, or an automatic's torque converter slipping, as when pulling away. Other tyre size: change `revsPerMile` in
+  `src/cars.h`.
+- **RPM bar** scaled to the car, red from its redline.
+- **MORE:** current and trip MPG, estimated from the airflow sensor (or manifold pressure if there is none). Check it
+  against a fill-up before trusting it.
+- **Transmission fluid temperature** on the Accord (experimental: Honda Mode 22 PID 2201, worked out by owners of other
+  Hondas of that age). Read-only.
 - **READY tab:** emissions readiness monitors, plus miles and warm-ups since the codes were cleared. The verdict
   follows the federal rule for 2001 and newer cars (at most one monitor not ready); your state may be stricter.
 - **Honda code descriptions** (P1xxx, VTEC, VTC) and a "check this first" tip on common ones.
-- Home mode web page is at `http://element-obd.local`.
+- **Two adapters** are remembered, so each car can keep its own. Add the second with NEW ADAPTER; after that the CYD
+  finds whichever is in range.
+- Without a VIN the car is taken for the Element. Upstream takes any CAN car without one for a Silverado and sends it
+  GM transmission requests.
+- Each car has its own code history. The home mode web page is at `http://honda-obd.local`.
 
-Other vehicles still work: a VIN from another car gets CYD-OBD2's own profiles.
+Other vehicles still work: they get CYD-OBD2's own profiles.
 
 ## Install
 
@@ -48,7 +60,7 @@ Wrong build = white screen or odd colours. Nothing is damaged, try the next one.
 ## Tests
 
 `pio run -e cyd` once (downloads the libraries), then `test/sim/run.sh`. It runs the real firmware code on a PC against
-a simulated ELM327 and Element, and saves the screens in `test/sim/out`.
+a simulated ELM327, Element and Accord, and saves the screens in `test/sim/out`.
 
 ## Credit
 
@@ -108,9 +120,9 @@ Bring the CYD into the house to read its saved code history on your phone or com
 
 - **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
 - **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
-- **Web page:** `http://element-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
+- **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
-- **Firmware updates over WiFi:** `http://element-obd.local/update` (ElegantOTA). Upload `Element-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
+- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
 - **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the vehicle again.
 - **Display settings** (on the web page): **Invert colours** (for a panel that shows a negative picture) and **Rotate 180°** (USB on the left; touch follows, no recalibration needed). They take effect at once and are remembered.
 

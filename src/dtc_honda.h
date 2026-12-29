@@ -1,6 +1,8 @@
 // Honda trouble codes that the generic table lacks or words unhelpfully, and first things to check.
-// Only used for the Element: other makers use the same P1 numbers for different faults.
+// Only used for the Hondas: other makers use the same P1 numbers for different faults.
 #pragma once
+
+enum HondaKind { NOT_HONDA, HONDA_4CYL, HONDA_V6 };
 
 static const DtcText DTC_HONDA[] = {
   {"P0341", "VTC (cam timing) phase gap"},
@@ -41,7 +43,7 @@ static const DtcText HONDA_TIPS[] = {
   {"P0302", "Swap coils: does the misfire move?"},
   {"P0303", "Swap coils: does the misfire move?"},
   {"P0304", "Swap coils: does the misfire move?"},
-  {"P0325", "Check sensor wiring under the intake manifold."},
+  {"P0325", "Check the knock sensor and its wiring."},
   {"P0341", "Check oil level first, then VTC parts and chain."},
   {"P0420", "Rule out exhaust leaks before buying a converter."},
   {"P0455", "Check the gas cap and its seal first."},
@@ -55,6 +57,15 @@ static const DtcText HONDA_TIPS[] = {
   {"P2647", "Check the oil level first, then VTEC switch."},
 };
 
-static const char *hondaTip(const char *code) {
+// The V6 has no VTC, so this one means a plain cam sensor fault there.
+static bool only4Cyl(const char *code) { return strcmp(code, "P0341") == 0; }
+
+static const char *hondaTip(const char *code, HondaKind k) {
+  if (k == NOT_HONDA || (k == HONDA_V6 && only4Cyl(code))) return nullptr;
   return dtcListLookup(HONDA_TIPS, DTC_N(HONDA_TIPS), code);
+}
+
+static const char *hondaText(const char *code, HondaKind k) {
+  if (k == NOT_HONDA || (k == HONDA_V6 && only4Cyl(code))) return nullptr;
+  return dtcListLookup(DTC_HONDA, DTC_N(DTC_HONDA), code);
 }

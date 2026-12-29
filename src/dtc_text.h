@@ -181,8 +181,8 @@ static String dtcCategory(const char *code) {
 #include "dtc_honda.h"
 
 // Short text for one-line list rows: the hand-written short name when there is one.
-static String dtcDescription(const char *code, bool honda) {
-  const char *t = honda ? dtcListLookup(DTC_HONDA, DTC_N(DTC_HONDA), code) : nullptr;
+static String dtcDescription(const char *code, HondaKind honda) {
+  const char *t = hondaText(code, honda);
   if (!t) t = dtcListLookup(DTC_TEXT, DTC_N(DTC_TEXT), code);
   if (!t) t = dtcDbLookup(code);
   if (!t) t = dtcListLookup(DTC_U_TEXT, DTC_N(DTC_U_TEXT), code);
@@ -190,8 +190,8 @@ static String dtcDescription(const char *code, bool honda) {
 }
 
 // Full text for the detail view: the SAE wording when the table has it.
-static String dtcFullDescription(const char *code, bool honda) {
-  const char *t = honda ? dtcListLookup(DTC_HONDA, DTC_N(DTC_HONDA), code) : nullptr;
+static String dtcFullDescription(const char *code, HondaKind honda) {
+  const char *t = hondaText(code, honda);
   if (!t) t = dtcDbLookup(code);
   if (!t) t = dtcListLookup(DTC_TEXT, DTC_N(DTC_TEXT), code);
   if (!t) t = dtcListLookup(DTC_U_TEXT, DTC_N(DTC_U_TEXT), code);

@@ -12,8 +12,10 @@ struct BluetoothSerial : Stream {
   uint32_t readyAt = 0;
   bool begin(const char *, bool) { return true; }
   void end() { up = false; }
-  void setPin(const char *) {}
-  bool connect(uint8_t *) { return up = true; }
+  int reachable = -1;             // last byte of the only adapter in range, -1 = any
+  std::string pin, tries;         // connection attempts: "<last MAC byte>/<pin> "
+  void setPin(const char *p) { pin = p; }
+  bool connect(uint8_t *m) { tries += std::to_string(m[5]) + "/" + pin + " "; return up = reachable < 0 || reachable == m[5]; }
   void disconnect() { up = false; }
   bool connected() { return up; }
   BTScanResults *discover(int) { static BTScanResults r; return &r; }

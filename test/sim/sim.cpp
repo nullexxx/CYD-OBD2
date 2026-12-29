@@ -72,6 +72,9 @@ struct Car {
   uint16_t ff = 0;
   uint8_t rdyD = 0x00;  // monitors not complete
   int kmSince = 1200, warmups = 40;
+  const CarSpec *spec = &SPEC_ELEMENT;
+  int atfC = 0;                 // transmission fluid, 0 = no automatic
+  std::string header = "DB33F1";
   std::vector<std::string> log;
 } car;
 
@@ -129,10 +132,18 @@ static std::string elm327(std::string c) {
   if (c == "ATZ" || c == "ATI") return "ELM327 v1.5\r";
   if (c == "ATRV") return car.engineOn ? "14.1V\r" : "12.4V\r";
   if (c == "ATDPN") return std::string("A") + car.proto + "\r";
+  if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
   if (c.rfind("AT", 0) == 0) return "OK\r";
   car.log.push_back(c);
   if (!car.keyOn) return "UNABLE TO CONNECT\r";
   int svc = strtol(c.substr(0, 2).c_str(), nullptr, 16);
+  if (c == "222201") {  // Honda ATF: 29-bit cars want the transmission computer's own address
+    if (!car.atfC || (car.proto == '7') != (car.header == "DA1DF1")) return "NO DATA\r";
+    std::string h = hex({0x62, 0x22, 0x01});
+    for (int k = 0; k < 36; k++) h += hex({k == 26 ? car.atfC + 40 : 0x55});
+    return isoTp(h);
+  }
+  if (svc != 0x22 && car.header == "DA1DF1") return "NO DATA\r";  // engine data asked of the wrong computer
   if (svc == 0x01) {
     int p = strtol(c.substr(2, 2).c_str(), nullptr, 16);
     std::string d = pid(p);
@@ -199,7 +210,7 @@ static void shot(const char *name) {
 }
 static void drive(int gear, float mph, float gps) {
   car.mph = mph; car.mafGps = gps; car.engineOn = true;
-  car.rpm = gear ? mph * EL_GEARS[gear - 1] * EL_FINAL_DRIVE * 750 / 60 : 800;
+  car.rpm = gear ? mph * car.spec->gears[gear - 1] * car.spec->finalDrive * car.spec->revsPerMile / 60 : 800;
 }
 static void boot() {
   SerialBT.up = false;
@@ -212,18 +223,31 @@ static void boot() {
 
 int main() {
   // ---- maths
-  int wrong = 0;
-  for (int g = 1; g <= 5; g++)
-    for (float m = 8; m < 110; m += 0.5f) {
-      float r = m * EL_GEARS[g - 1] * EL_FINAL_DRIVE * 750 / 60;
-      if (r < 1100 || r > 6800) continue;
-      // speed is reported in whole km/h, and tyre wear / pressure moves the ratio a few percent
-      for (float e : {0.96f, 1.0f, 1.04f}) if (elGear(r * e, roundf(m * 1.60934f) * 0.621371f) != g) wrong++;
-    }
-  check(wrong == 0, "gear estimate right for all 5 gears, 8-110 mph, +/-4% tyre error (" + std::to_string(wrong) + " wrong)");
-  check(elGear(800, 30) == 0 && elGear(3000, 0) == 0, "no gear shown when coasting at idle or stopped");
-  check(fabsf(elMpg(60, 25) - 26.6f) < 0.3f, "60 mph at 25 g/s of air = 26.6 mpg");
-  float idle = elAirflowFromMap(750, 30, 80);
+  const CarSpec *all[] = {&SPEC_ELEMENT, &SPEC_ACCORD_LX, &SPEC_ACCORD_EX, &SPEC_ACCORD_V6};
+  for (const CarSpec *c : all) {
+    int wrong = 0;
+    for (int g = 1; g <= 5; g++)
+      for (float m = 8; m < 110; m += 0.5f) {
+        float rpm = m * c->gears[g - 1] * c->finalDrive * c->revsPerMile / 60;
+        if (rpm < 1100 || rpm > c->redline) continue;
+        // speed comes in whole km/h, tyre wear moves the ratio, and automatics slip
+        for (float e : {0.97f, 1.0f, 1.04f, c->automatic ? 1.08f : 1.0f})
+          if (carGear(*c, rpm * e, roundf(m * 1.60934f) * 0.621371f) != g) wrong++;
+      }
+    check(wrong == 0, std::string("gear estimate, ") + (c == all[0] ? "Element" : c == all[1] ? "Accord LX" : c == all[2] ? "Accord EX" : "Accord V6") + ": all 5 gears, 8-110 mph (" + std::to_string(wrong) + " wrong)");
+  }
+  check(carGear(SPEC_ELEMENT, 800, 30) == 0 && carGear(SPEC_ELEMENT, 3000, 0) == 0 && carGear(SPEC_ACCORD_LX, 2500, 9) == 0,
+        "no gear shown when coasting at idle, stopped, or with the converter slipping hard");
+  struct { const char *vin; CarId id; } vins[] = {
+    {"5J6YH18907L000000", CAR_ELEMENT},   {"1HGCP26309A000000", CAR_ACCORD_LX}, {"JHMCP26409C000000", CAR_ACCORD_LX},
+    {"1HGCP26709A000000", CAR_ACCORD_EX}, {"1HGCP26809A000000", CAR_ACCORD_EX}, {"1HGCP36809A000000", CAR_ACCORD_V6},
+    {"1HGCS12709A000000", CAR_ACCORD_EX}, {"1HGCS22809A000000", CAR_ACCORD_V6}, {"1HGCP25309A000000", CAR_OTHER},
+    {"1HGCM56309A000000", CAR_OTHER},     {"1GCRCSE0XBZ000000", CAR_OTHER}};
+  bool vinOk = true;
+  for (auto &v : vins) vinOk &= carFromVin(v.vin) == v.id;
+  check(vinOk, "11 VIN patterns sorted correctly (manual and older Accords left out)");
+  check(fabsf(calcMpg(60, 25) - 26.6f) < 0.3f, "60 mph at 25 g/s of air = 26.6 mpg");
+  float idle = airflowFromMap(SPEC_ELEMENT, 750, 30, 80);
   check(idle > 2 && idle < 5, "idle airflow worked out from manifold pressure is plausible");
   const uint8_t two[] = {0x41, 1, 0, 7, 0x65, 0x04, 0x41, 1, 0x81, 4, 0, 0};
   Readiness rr = parseReadiness(two, 12);
@@ -237,15 +261,15 @@ int main() {
   prefs.putString("name", "OBDII");
   drive(3, 38, 11);
   boot();
-  check(state == ST_RUN && isElement() && detectedBy == "VIN" && vinYear == 2007, "Element recognised from its VIN, 2007");
+  check(state == ST_RUN && (profile == &PROF_ELEMENT) && detectedBy == "VIN" && vinYear == 2007, "Element recognised from its VIN, 2007");
   run(4000);
   check(gearShown() == 3 && lroundf(pids[P_SPD].value) == 38, "gauges running: 38 mph in 3rd");
   shot("gauges");
   drive(2, 55, 60); run(4000); shot("gauges-redline");
   check(gearShown() == 2 && tft.px[110 * 320 + 20] == C_BAD, "past 6500 rpm in 2nd: red bar");
   drive(0, 30, 3); run(4000); check(gearShown() == 0, "clutch in at 30 mph: no gear");
-  for (int g = 1; g <= 5; g++) { drive(g, 12 * g, 8); run(3000); check(gearShown() == g, "screen shows gear " + std::to_string(g)); }
-  drive(5, 65, 24); run(3000); trip = ElTrip(); run(60000);
+  for (int g = 1; g <= 5; g++) { drive(g, 12 * g, 8); run(3000); check(gearShown() == g, "Element: screen shows gear " + std::to_string(g)); }
+  drive(5, 65, 24); run(3000); trip = Trip(); run(60000);
   tab(PG_MORE); run(4000); shot("more");
   check(trip.ready() && fabsf(trip.mpg() - 30.1f) < 0.5f, "trip MPG is 30.1 after a minute at 65 mph (" + std::to_string(trip.mpg()) + ")");
   check(asked("0110") && !pids[P_MAF].unsupported, "airflow sensor used for MPG");
@@ -291,13 +315,47 @@ int main() {
 
   // ---- the car does not report a VIN (upstream would call it a Silverado)
   car.answers0902 = false; car.log.clear(); boot(); tab(PG_MORE); run(6000);
-  check(isElement() && detectedBy == "default" && !asked("221940"), "no VIN: still the Element, still no GM requests");
+  check((profile == &PROF_ELEMENT) && detectedBy == "default" && !asked("221940"), "no VIN: still the Element, still no GM requests");
   // ---- 29-bit CAN, no MAF sensor
-  car.proto = '7'; car.maf = false; car.log.clear(); car.answers0902 = true; car.mapKpa = 55; drive(5, 60, 0); trip = ElTrip(); boot(); run(60000);
-  check(isElement() && !asked("0110") && trip.ready() && trip.mpg() > 15 && trip.mpg() < 60, "no MAF, 29-bit CAN: trip MPG from manifold pressure, MAF never asked for (" + std::to_string(trip.mpg()) + ")");
+  car.proto = '7'; car.maf = false; car.log.clear(); car.answers0902 = true; car.mapKpa = 55; drive(5, 60, 0); trip = Trip(); boot(); run(60000);
+  check((profile == &PROF_ELEMENT) && !asked("0110") && trip.ready() && trip.mpg() > 15 && trip.mpg() < 60, "no MAF, 29-bit CAN: trip MPG from manifold pressure, MAF never asked for (" + std::to_string(trip.mpg()) + ")");
   tab(PG_MORE); run(4000); shot("more-no-maf");
-  // ---- another car
-  car.vin = "1GCRCSE0XBZ000000"; car.proto = '6'; car.log.clear(); boot(); tab(PG_MORE); run(6000);
+  // ---- the Accord: 4-cylinder EX automatic
+  car.proto = '6';
+  car.vin = "1HGCP26709A000000"; car.spec = &SPEC_ACCORD_EX; car.maf = true; car.atfC = 82; car.stored = {0x2646}; car.ff = 0;
+  drive(4, 45, 13); car.log.clear(); boot(); run(4000);
+  check(profile == &PROF_ACCORD_EX && vinYear == 2009 && gearShown() == 4, "Accord EX recognised, 45 mph in 4th");
+  shot("accord-gauges");
+  for (int g = 1; g <= 5; g++) { drive(g, 13 * g, 10); car.rpm *= 1.06; run(3000); check(gearShown() == g, "Accord: gear " + std::to_string(g) + " with 6% converter slip"); }
+  tab(PG_MORE); run(8000); shot("accord-more");
+  check(pids[P_TRANS].valid && fabsf(pids[P_TRANS].value - 179.6f) < 0.2f, "Accord: fluid 82 C = 180 F (" + std::to_string(pids[P_TRANS].value) + ")");
+  check(car.header != "DA1DF1" && pids[P_SPD].valid, "normal readings carry on after each fluid temperature");
+  check(!asked("221940"), "Accord: no GM requests");
+  tab(PG_CODES); run(500); shot("accord-codes");
+  check(sees("VTEC oil pressure switch"), "Accord: Honda descriptions");
+  car.proto = '7'; boot(); tab(PG_MORE); run(8000);
+  check(asked("222201") && pids[P_TRANS].valid && pids[P_RPM].valid, "same on 29-bit CAN, asked by address");
+  car.atfC = 0; boot(); tab(PG_MORE); run(12000);
+  check(!pids[P_TRANS].valid && pids[P_SPD].valid && state == ST_RUN, "fluid temperature not answered: blank tile, the rest keeps working");
+  // ---- V6
+  car.vin = "1HGCP36809A000000"; car.spec = &SPEC_ACCORD_V6; car.atfC = 90; car.stored = {0x0341}; drive(5, 65, 20); boot();
+  tab(PG_MORE); run(8000); shot("accord-v6-more");
+  check(profile == &PROF_ACCORD_V6 && hondaKind() == HONDA_V6, "Accord V6 recognised");
+  tab(PG_CODES); run(500);
+  check(!sees("VTC"), "V6: no VTC wording for P0341 (that engine has none)");
+  check(histVehicles(new String[8], 8) >= 2, "each car keeps its own code history");
+  handleRoot(); f = fopen("out/web.html", "w"); fputs(web.body.c_str(), f); fclose(f);
+  // ---- an adapter left in each car
+  Found second; second.name = "OBDII"; memcpy(second.mac, mac, 6); second.mac[5] = 9;
+  SerialBT.disconnect(); useAdapter(second);
+  check(haveAdapter2 && adapterMac[5] == 9 && adapterMac2[5] == 3, "a new adapter is added, the old one kept");
+  SerialBT.reachable = 3; SerialBT.tries = ""; boot(); run(20000);
+  check(state == ST_RUN && adapterMac[5] == 3, "only the other car's adapter in range: found by itself (" + SerialBT.tries + ")");
+  SerialBT.reachable = 77; SerialBT.tries = ""; SerialBT.up = false; run(40000);
+  check(state == ST_HOME && SerialBT.tries == "3/1234 9/1234 3/0000 9/0000 ", "neither in range: both tried with both PINs, then home mode");
+  SerialBT.reachable = -1;
+  // ---- another make
+  car.atfC = 0; car.vin = "1GCRCSE0XBZ000000"; car.proto = '6'; car.log.clear(); boot(); tab(PG_MORE); run(6000);
   check(profile == &PROF_SILVERADO && asked("221940"), "a Silverado is still recognised as one");
   tab(PG_GAUGES); run(3000); shot("other-car");
 

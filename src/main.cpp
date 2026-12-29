@@ -1,5 +1,6 @@
 /*
-  Element OBD: CYD-OBD tailored to a 2007 Honda Element SC with the 5-speed manual.
+  Honda OBD: CYD-OBD tailored to a 2007 Honda Element SC (5-speed manual) and a 2009 Honda
+  Accord (automatic). Which one it is plugged into is read from the VIN.
   Fork of https://github.com/Grey-Lancaster/CYD-OBD2 - see README.md for what is different.
 
   CYD-OBD: OBD-II gauges and trouble codes on a 2.8" CYD (ESP32-2432S028).
@@ -36,10 +37,10 @@
 #include <TouchWifiProvisioner.h>
 #include "esp_bt.h"
 #include "dtc_text.h"
-#include "element.h"
+#include "cars.h"
 
-#define FW_VERSION "0.5.8-element.1"
-#define HOSTNAME "element-obd"  // http://element-obd.local in home mode
+#define FW_VERSION "0.5.8-honda.2"
+#define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
 #define XPT2046_IRQ 36
@@ -89,8 +90,12 @@ struct Profile {
   uint8_t banks;      // 1 = inline engine (no bank 2 trims to ask for)
   bool gmTransTemp;   // GM CAN trucks: transmission temp via Mode 22 from the TCM
   bool diesel;        // compression ignition: no fuel trims, show boost instead
+  const CarSpec *spec;  // our Hondas (cars.h): gear, MPG, Honda codes; nullptr for other vehicles
 };
-static const Profile PROF_ELEMENT = {"ELEM", "Honda Element", 1, false};
+static const Profile PROF_ELEMENT = {"ELEM", "Honda Element", 1, false, false, &SPEC_ELEMENT};
+static const Profile PROF_ACCORD_LX = {"ACLX", "Honda Accord", 1, false, false, &SPEC_ACCORD_LX};
+static const Profile PROF_ACCORD_EX = {"ACEX", "Honda Accord", 1, false, false, &SPEC_ACCORD_EX};
+static const Profile PROF_ACCORD_V6 = {"ACV6", "Honda Accord V6", 2, false, false, &SPEC_ACCORD_V6};
 static const Profile PROF_H3 = {"H3", "Hummer H3", 1, false};
 static const Profile PROF_SILVERADO = {"SILV", "Silverado", 2, true};
 static const Profile PROF_GENERIC = {"GEN", "Vehicle", 2, false};
@@ -99,7 +104,9 @@ static const Profile PROF_F73 = {"F73", "Ford 7.3L Diesel", 2, false, true};
 static const Profile PROF_F60 = {"F60", "Ford 6.0L Diesel", 2, false, true};
 static const Profile PROF_F64 = {"F64", "Ford 6.4L Diesel", 2, false, true};
 static const Profile *profile = &PROF_ELEMENT;
-static bool isElement() { return profile == &PROF_ELEMENT; }
+static bool isHonda() { return profile->spec != nullptr; }
+static bool isAuto() { return isHonda() && profile->spec->automatic; }
+static HondaKind hondaKind() { return !isHonda() ? NOT_HONDA : profile->banks > 1 ? HONDA_V6 : HONDA_4CYL; }
 static String vin;          // empty if the vehicle did not report one
 static int vinYear = 0;
 static String detectedBy;   // "VIN" or "protocol"
@@ -108,6 +115,10 @@ static int codeAlert = 0;   // last code read: 0 none, 1 pending only, 2 stored 
 static uint8_t adapterMac[6];
 static bool haveAdapter = false;
 static String adapterName;
+// A second adapter, for one left in each car. When one can't be reached the other is tried.
+static uint8_t adapterMac2[6];
+static bool haveAdapter2 = false;
+static String adapterName2;
 static String protoText = "?";
 static String elmVersion = "?";
 static bool isCan = false;
@@ -480,7 +491,7 @@ static bool notSupported(int id) {
   return pidMapKnown && PID_CODE[id] && !pidSupported(PID_CODE[id]);
 }
 
-// P_TRANS has no reader: it is a blocking GM-specific request (see readGmTransTemp).
+// P_TRANS has no reader: it is a blocking GM-specific request (see readTransTemp).
 static Pid pids[P_COUNT] = {
   {rdRpm, nullptr},    {rdSpd, kphToMph},   {rdEct, cToF},       {rdIat, cToF},     {rdVolt, nullptr},
   {rdLoad, nullptr},   {rdTps, nullptr},    {rdStft, nullptr},   {rdLtft, nullptr},
@@ -492,9 +503,10 @@ static const int N_COLD = sizeof(COLD) / sizeof(COLD[0]);
 static const PidId MORE_LIST[] = {P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_VOLT};
 static const int N_MORE = sizeof(MORE_LIST) / sizeof(MORE_LIST[0]);
 
-// Element: speed and airflow come round more often, for the MPG tiles.
-static const PidId MORE_ELEMENT[] = {P_SPD, P_MAF, P_TIMING, P_RPM, P_SPD, P_MAF, P_MAP, P_VOLT, P_SPD, P_MAF, P_FUEL, P_IAT};
-static const int N_MORE_ELEMENT = sizeof(MORE_ELEMENT) / sizeof(MORE_ELEMENT[0]);
+// Hondas: speed and airflow come round more often, for the MPG tiles.
+static const PidId MORE_HONDA[] = {P_SPD, P_MAF, P_TIMING, P_RPM, P_SPD, P_MAF, P_MAP, P_VOLT, P_SPD, P_MAF, P_FUEL, P_IAT,
+                                   P_STFT2, P_LTFT2};  // bank 2: V6 only (usable() skips it otherwise)
+static const int N_MORE_HONDA = sizeof(MORE_HONDA) / sizeof(MORE_HONDA[0]);
 
 static int curPid = -1;  // PID query in flight, or -1
 
@@ -537,8 +549,8 @@ static bool usableTrans() {
   return !p.unsupported;
 }
 
-// ------------------------------------------------------------------ Element: airflow, MPG
-static ElTrip trip;
+// ------------------------------------------------------------------ Hondas: airflow, MPG
+static Trip trip;
 
 static bool haveMaf() { return !notSupported(P_MAF) && !pids[P_MAF].unsupported; }
 
@@ -549,14 +561,14 @@ static bool airflow(float &gps) {
     return pids[P_MAF].valid;
   }
   if (!pids[P_MAP].valid || !pids[P_RPM].valid || !pids[P_IAT].valid) return false;
-  gps = elAirflowFromMap(pids[P_RPM].value, pids[P_MAP].value, pids[P_IAT].value);
+  gps = airflowFromMap(*profile->spec, pids[P_RPM].value, pids[P_MAP].value, pids[P_IAT].value);
   return true;
 }
 
 // Called after each new airflow reading.
 static void tripStep() {
   float gps;
-  if (isElement() && pids[P_SPD].valid && airflow(gps)) trip.add(millis(), pids[P_SPD].value, gps);
+  if (isHonda() && pids[P_SPD].valid && airflow(gps)) trip.add(millis(), pids[P_SPD].value, gps);
 }
 
 // RPM and speed every other query; the slower values take turns in between.
@@ -566,8 +578,8 @@ static int nextPid() {
   static uint8_t cold = 0;
   static uint8_t more = 0;
   if (page == PG_MORE) {
-    const PidId *list = isElement() ? MORE_ELEMENT : MORE_LIST;
-    int n = isElement() ? N_MORE_ELEMENT : N_MORE;
+    const PidId *list = isHonda() ? MORE_HONDA : MORE_LIST;
+    int n = isHonda() ? N_MORE_HONDA : N_MORE;
     for (int k = 0; k < n; k++) {
       int id = list[more++ % n];
       if (usable(id)) return id;
@@ -581,9 +593,9 @@ static int nextPid() {
     if (s == 1 || s == 3) {
       for (int k = 0; k < N_COLD; k++) {
         int id = COLD[cold++ % N_COLD];
-        // Element: airflow for the trip MPG, from the MAF or else the manifold pressure
-        if (id == P_MAF && !(isElement() && haveMaf())) continue;
-        if (id == P_MAP && isElement() && !haveMaf()) {
+        // Hondas: airflow for the trip MPG, from the MAF or else the manifold pressure
+        if (id == P_MAF && !(isHonda() && haveMaf())) continue;
+        if (id == P_MAP && isHonda() && !haveMaf()) {
           if (usable(id)) return id;
           continue;
         }
@@ -597,16 +609,16 @@ static int nextPid() {
 }
 
 static void enterInit();
-static void readGmTransTemp();
+static void readTransTemp();
 static uint32_t nextTransAt = 0;
 
 // One step of the non-blocking query cycle. Call often.
 static void pollStep() {
   if (millis() < pollPauseUntil) return;
-  // Between normal queries, every 2 s on the MORE page: GM transmission temp (blocking).
-  if (curPid < 0 && page == PG_MORE && profile->gmTransTemp && millis() >= nextTransAt && usableTrans()) {
+  // Between normal queries, every 2 s on the MORE page: transmission temp (blocking).
+  if (curPid < 0 && page == PG_MORE && (profile->gmTransTemp || isAuto()) && millis() >= nextTransAt && usableTrans()) {
     nextTransAt = millis() + 2000;
-    readGmTransTemp();
+    readTransTemp();
     return;
   }
   if (curPid < 0) curPid = nextPid();
@@ -725,7 +737,7 @@ static void drawGaugesStatic() {
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString("RPM", 168, 84, 2);
   tft.drawString("MPH", 312, 84, 2);
-  if (isElement()) {
+  if (isHonda()) {
     tft.setTextDatum(TL_DATUM);
     tft.drawString("GEAR", 4, 84, 2);
     drawGear(true);
@@ -749,16 +761,16 @@ static void drawBigNumber(const Pid &p, int rightX, int maxW, int rounding) {
   tft.setTextPadding(0);
 }
 
-// Estimated gear in a box left of the RPM (Element only).
+// Estimated gear in a box left of the RPM (Hondas only).
 static void drawGear(bool force) {
   static int shown = -1, candidate = 0;
-  if (!isElement()) return;
+  if (!isHonda()) return;
   // RPM and speed are read one after the other, so take a gear only when two looks agree. On a
   // timer, not on new values: at a steady speed the values stop changing.
   static uint32_t last = 0;
   if (!force && millis() - last < 200) return;
   last = millis();
-  int g = pids[P_RPM].valid && pids[P_SPD].valid ? elGear(pids[P_RPM].value, pids[P_SPD].value) : 0;
+  int g = pids[P_RPM].valid && pids[P_SPD].valid ? carGear(*profile->spec, pids[P_RPM].value, pids[P_SPD].value) : 0;
   bool agreed = g == candidate;
   candidate = g;
   if (!force && (!agreed || g == shown)) return;
@@ -773,9 +785,9 @@ static void drawGear(bool force) {
 
 static void drawRpmBar() {
   const int x = 8, y = 104, w = 304, h = 12;
-  const int maxRpm = isElement() ? EL_RPM_MAX : isDiesel ? 4000 : 6000;  // diesels redline around 3000-3500
-  const float amber = isElement() ? EL_RPM_AMBER : maxRpm * 0.75f;
-  const float red = isElement() ? EL_REDLINE : maxRpm * 0.87f;
+  const int maxRpm = isHonda() ? profile->spec->rpmMax : isDiesel ? 4000 : 6000;  // diesels redline around 3000-3500
+  const float amber = isHonda() ? profile->spec->redline - 500 : maxRpm * 0.75f;
+  const float red = isHonda() ? profile->spec->redline : maxRpm * 0.87f;
   float v = pids[P_RPM].valid ? pids[P_RPM].value : 0;
   int fill = constrain((int)(v / maxRpm * w), 0, w);
   uint16_t c = v < amber ? C_GOOD : (v < red ? C_WARN : C_BAD);
@@ -818,7 +830,7 @@ static void drawTrimTile(const Tile &tile, PidId sid, PidId lid) {
 static void updateGauges() {
   drawGear(false);
   if (pids[P_RPM].dirty) {
-    drawBigNumber(pids[P_RPM], 168, isElement() ? 130 : 160, 10);
+    drawBigNumber(pids[P_RPM], 168, isHonda() ? 130 : 160, 10);
     drawRpmBar();
     pids[P_RPM].dirty = false;
   }
@@ -866,12 +878,14 @@ static void updateGauges() {
 
 // ------------------------------------------------------------------ MORE page
 static const Tile MORE_TILES[6] = {
-  {4, 40, "B2 trim S/L (%)"}, {110, 40, "Trans (F)"},     {216, 40, "Timing (deg)"},
+  {4, 40, "B2 trim (%)"}, {110, 40, "Trans (F)"},     {216, 40, "Timing (deg)"},
   {4, 100, "MAF (g/s)"},      {110, 100, "Manifold kPa"}, {216, 100, "Fuel level %"},
 };
 
-// Element: the V8 / GM-only tiles make way for fuel economy.
+// Hondas: the V8 / GM-only tiles make way for fuel economy.
 static const Tile MPG_TILES[2] = {{4, 40, "MPG now"}, {110, 40, "MPG trip"}};
+// Third row on the automatic Accord.
+static const Tile ATF_TILE = {4, 160, "Trans fluid F"}, B2_TILE = {110, 160, "B2 trim (%)"};
 static String mpgShown[2];
 
 static void updateMpgTiles() {
@@ -880,7 +894,7 @@ static void updateMpgTiles() {
   last = millis();
   float gps;
   bool ok = pids[P_SPD].valid && airflow(gps);
-  String t[2] = {ok ? String(lroundf(elMpg(pids[P_SPD].value, gps))) : String("--"),
+  String t[2] = {ok ? String(lroundf(calcMpg(pids[P_SPD].value, gps))) : String("--"),
                  trip.ready() ? String(trip.mpg(), 1) : String("--")};
   for (int i = 0; i < 2; i++)
     if (t[i] != mpgShown[i]) {
@@ -891,26 +905,35 @@ static void updateMpgTiles() {
 
 static void drawMoreStatic() {
   tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
-  for (int i = 0; i < 6; i++) drawTileFrame(isElement() && i < 2 ? MPG_TILES[i] : MORE_TILES[i]);
+  for (int i = 0; i < 6; i++) drawTileFrame(isHonda() && i < 2 ? MPG_TILES[i] : MORE_TILES[i]);
   mpgShown[0] = mpgShown[1] = "";
+  if (isAuto()) drawTileFrame(ATF_TILE);
+  if (isAuto() && profile->banks > 1) drawTileFrame(B2_TILE);
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
-  int y = 164;
+  int y = isAuto() ? 218 : 164;
   tft.drawString(String(profile->name) + (vinYear ? String(" ") + vinYear : String("")) + " (by " + detectedBy + ")", 8, y, 2);
   tft.setTextColor(C_EDGE, C_BG);
-  if (isElement()) {
+  if (isAuto()) {
+    // no room for notes under the third row of tiles
+  } else if (isHonda()) {
     tft.drawString(String("MPG is estimated from ") + (haveMaf() ? "the airflow sensor." : "manifold pressure."), 8, y + 20, 2);
     tft.drawString("Trip starts when the CYD is switched on.", 8, y + 40, 2);
   } else if (isDiesel) tft.drawString("Diesel: no fuel trims. Boost is on GAUGES.", 8, y + 20, 2);
   else if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
   if (profile->gmTransTemp) tft.drawString("Trans temp is GM-specific (experimental).", 8, y + 40, 2);
-  else if (!isElement()) tft.drawString("Trans temp: GM CAN trucks only.", 8, y + 40, 2);
+  else if (!isHonda()) tft.drawString("Trans temp: GM CAN trucks only.", 8, y + 40, 2);
   for (Pid &p : pids) p.dirty = true;
 }
 
 static void updateMore() {
-  if (isElement()) {
+  if (isHonda()) {
     updateMpgTiles();
+    if (isAuto() && pids[P_TRANS].dirty) {
+      float v = pids[P_TRANS].value;
+      drawSimpleTile(ATF_TILE, P_TRANS, 0, v >= 240 ? C_BAD : v >= 220 ? C_WARN : C_TEXT);
+    }
+    if (isAuto() && profile->banks > 1 && (pids[P_STFT2].dirty || pids[P_LTFT2].dirty)) drawTrimTile(B2_TILE, P_STFT2, P_LTFT2);
     pids[P_STFT2].dirty = pids[P_LTFT2].dirty = pids[P_TRANS].dirty = false;
   }
   if (pids[P_STFT2].dirty || pids[P_LTFT2].dirty) {
@@ -1214,8 +1237,7 @@ static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
 
 // GM CAN trucks (6L80 etc.): Mode 22 PID 1940 from the transmission module at CAN id 7E2,
 // transmission fluid temp = A - 40 deg C. Blocking; only called between normal queries.
-static void readGmTransTemp() {
-  Pid &p = pids[P_TRANS];
+static float gmTransTemp() {  // deg F, or -999
   int8_t s = ELM_GENERAL_ERROR;
   String resp;
   if (elm.sendCommand_Blocking("ATSH7E2") == ELM_SUCCESS) {
@@ -1230,22 +1252,45 @@ static void readGmTransTemp() {
     lo = hexVal(resp[i + 7]);
   }
   int a = (hi >= 0 && lo >= 0) ? (hi << 4 | lo) : -1;
-  if (s == ELM_SUCCESS && a >= 0) {
-    float f = cToF(a - 40);
+  if (s == ELM_SUCCESS && a >= 0) return cToF(a - 40);
+  Serial.printf("GM trans temp: state %d reply '%s'\n", s, resp.c_str());
+  return -999;
+}
+
+// Honda automatics, see parseHondaAtf. Asked of the transmission computer by address first, then
+// (cars that answer on 11-bit CAN, or have it built into the engine computer) of everyone.
+static float hondaAtfTemp() {
+  static bool byAddress = true;  // which way worked last
+  bool can29 = protoText.indexOf("29 bit") >= 0;
+  for (int k = 0; k < 2; k++, byAddress = !byAddress) {
+    if (byAddress && !can29) continue;
+    if (byAddress && elm.sendCommand_Blocking("ATSHDA1DF1") != ELM_SUCCESS) continue;
+    int8_t s = elm.sendCommand_Blocking("222201");
+    uint8_t b[128];
+    int n = s == ELM_SUCCESS ? payloadBytes(elm.payload, b, sizeof(b)) : 0;
+    if (byAddress) elm.sendCommand_Blocking("ATSHDB33F1");  // back to the normal OBD broadcast address
+    float f = parseHondaAtf(b, n);
+    if (f > -999) return f;
+    Serial.printf("ATF temp (%s): state %d, %d bytes\n", byAddress ? "by address" : "broadcast", s, n);
+  }
+  return -999;
+}
+
+static void readTransTemp() {
+  Pid &p = pids[P_TRANS];
+  float f = isAuto() ? hondaAtfTemp() : gmTransTemp();
+  if (f > -999) {
     if (!p.valid || fabsf(f - p.value) > 0.05f) p.dirty = true;
     p.value = f;
     p.valid = true;
     p.fails = 0;
     lastEcuOk = millis();
     okCount++;
-  } else {
-    Serial.printf("Trans temp: state %d reply '%s'\n", s, resp.c_str());
-    if (++p.fails >= 3) {
-      p.unsupported = true;
-      p.retryAt = millis() + 60000;
-      if (p.valid) p.dirty = true;
-      p.valid = false;
-    }
+  } else if (++p.fails >= 3) {
+    p.unsupported = true;
+    p.retryAt = millis() + 60000;
+    if (p.valid) p.dirty = true;
+    p.valid = false;
   }
 }
 
@@ -1289,12 +1334,16 @@ static void detectVehicle(char protocolChar) {
     vinYear = yearFromVin(vin[9]);
     String wmi = vin.substring(0, 3);
     bool gmTruck = (wmi[0] >= '1' && wmi[0] <= '3') && wmi[1] == 'G' && (wmi[2] == 'C' || wmi[2] == 'T');
-    if (vin.startsWith("5J6YH")) profile = &PROF_ELEMENT;
+    CarId car = carFromVin(vin.c_str());
+    if (car == CAR_ELEMENT) profile = &PROF_ELEMENT;
+    else if (car == CAR_ACCORD_LX) profile = &PROF_ACCORD_LX;
+    else if (car == CAR_ACCORD_EX) profile = &PROF_ACCORD_EX;
+    else if (car == CAR_ACCORD_V6) profile = &PROF_ACCORD_V6;
     else if (wmi == "5GT") profile = &PROF_H3;
     else if (gmTruck && isCan) profile = &PROF_SILVERADO;
     else profile = &PROF_GENERIC;
   } else {
-    // No VIN: this CYD lives in the Element. (Upstream takes any CAN car for a Silverado here and
+    // No VIN: assume the Element, the older of the two. (Upstream takes any CAN car for a Silverado here and
     // sends GM transmission requests.) Only J1850 VPW rules it out: no Honda uses that.
     detectedBy = "default";
     profile = protocolChar == '2' ? &PROF_H3 : &PROF_ELEMENT;
@@ -1620,7 +1669,7 @@ static void drawCodesCurrent() {
       HistEntry *e = histFind(dtcs[i].code);
       String right = (e && e->ff.valid) ? "FF" : "";
       drawCodeRow(dtcs[i].code, dtcs[i].pending ? C_WARN : C_BAD,
-                  (dtcs[i].pending ? "(pending) " : "") + dtcDescription(dtcs[i].code, isElement()), right, y);
+                  (dtcs[i].pending ? "(pending) " : "") + dtcDescription(dtcs[i].code, hondaKind()), right, y);
       y += ROW_H;
     }
   }
@@ -1660,7 +1709,7 @@ static void drawCodesHistory() {
     bool now = codeIsCurrent(e.code, &pend);
     uint16_t c = now ? (pend ? C_WARN : C_BAD) : C_LABEL;
     String right = String("x") + e.drives + (e.lastDrive == currentDrive ? "" : String(" #") + e.lastDrive);
-    drawCodeRow(e.code, c, dtcDescription(e.code, isElement()), right, y);
+    drawCodeRow(e.code, c, dtcDescription(e.code, hondaKind()), right, y);
     y += ROW_H;
   }
   drawButton(B3[0], "BACK", C_TEXT);
@@ -1685,7 +1734,7 @@ static void drawCodeDetail() {
 
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_TEXT, C_BG);
-  y = drawWrapped(dtcFullDescription(code, isElement()), 8, y, W - 16, 2, 16, 3) + 4;
+  y = drawWrapped(dtcFullDescription(code, hondaKind()), 8, y, W - 16, 2, 16, 3) + 4;
 
   tft.setTextColor(C_LABEL, C_BG);
   if (e) {
@@ -1716,7 +1765,7 @@ static void drawCodeDetail() {
     tft.drawString("No freeze frame for this code.", 8, y, 2);
   }
   drawButton(B3[0], "BACK", C_TEXT);
-  const char *tip = isElement() ? hondaTip(code) : nullptr;
+  const char *tip = hondaTip(code, hondaKind());
   if (tip) {
     tft.setTextDatum(TL_DATUM);
     tft.setTextColor(C_WARN, C_BG);
@@ -1943,7 +1992,7 @@ static void drawLinkPage() {
   updateLinkDynamic();
   tft.setTextDatum(BR_DATUM);
   tft.setTextColor(C_EDGE, C_BG);
-  tft.drawString("Element OBD v" FW_VERSION, W - 6, 199, 1);
+  tft.drawString("Honda OBD v" FW_VERSION, W - 6, 199, 1);
   drawButton(BTN_RECONNECT, "RECONNECT", C_ACCENT);
   drawButton(BTN_NEWADAPTER, "NEW ADAPTER", C_WARN);
   drawButton(BTN_TOUCHCAL, "TOUCH CAL", C_LABEL);
@@ -2005,12 +2054,34 @@ static void drawPickList() {
   drawButton(BTN_PICKHOME, "WIFI (HOME)", C_TEXT);
 }
 
+static void saveAdapters() {
+  prefs.putBytes("mac", adapterMac, 6);
+  prefs.putString("name", adapterName);
+  if (!haveAdapter2) return;
+  prefs.putBytes("mac2", adapterMac2, 6);
+  prefs.putString("name2", adapterName2);
+}
+
+static void swapAdapters() {
+  uint8_t t[6];
+  memcpy(t, adapterMac, 6);
+  memcpy(adapterMac, adapterMac2, 6);
+  memcpy(adapterMac2, t, 6);
+  String n = adapterName;
+  adapterName = adapterName2;
+  adapterName2 = n;
+}
+
 static void useAdapter(const Found &f) {
+  if (haveAdapter && memcmp(f.mac, adapterMac, 6) != 0) {  // keep the previous one as the second
+    memcpy(adapterMac2, adapterMac, 6);
+    adapterName2 = adapterName;
+    haveAdapter2 = true;
+  }
   memcpy(adapterMac, f.mac, 6);
   adapterName = f.name;
   haveAdapter = true;
-  prefs.putBytes("mac", adapterMac, 6);
-  prefs.putString("name", adapterName);
+  saveAdapters();
   state = ST_CONNECT;
 }
 
@@ -2070,23 +2141,27 @@ static void enterInit() {
 static void tryConnect() {
   showMessage("Connecting", adapterName.length() ? adapterName : macToString(adapterMac), "Bluetooth...");
   // Most ELM327 clones use PIN 1234, a few 0000: alternate between them.
-  SerialBT.setPin((connectTries % 2) ? "0000" : "1234");
+  // (with two adapters taking turns, each gets both PINs)
+  SerialBT.setPin((connectTries / (haveAdapter2 ? 2 : 1)) % 2 ? "0000" : "1234");
   connectTries++;
   bool ok = SerialBT.connect(adapterMac);
   if (ok) {
     Serial.println("Bluetooth connected");
     connectTries = 0;
     connectFails = 0;
+    if (haveAdapter2) saveAdapters();  // the one that answered goes first next time
     enterInit();
   } else {
     Serial.println("Bluetooth connect failed");
-    if (++connectFails >= 3) {  // adapter out of reach: probably in the house
+    const int maxFails = haveAdapter2 ? 4 : 3;
+    if (haveAdapter2) swapAdapters();
+    if (++connectFails >= maxFails) {  // adapter out of reach: probably in the house
       enterHome();
       return;
     }
     showConnectProblem("Can't reach adapter", "Key ON, phone Bluetooth off? Retrying.",
-                       String("WiFi home mode after ") + (3 - connectFails) + (3 - connectFails == 1 ? " more try." : " more tries."));
-    nextAttempt = millis() + 6000;
+                       String("WiFi home mode after ") + (maxFails - connectFails) + (maxFails - connectFails == 1 ? " more try." : " more tries."));
+    nextAttempt = millis() + (haveAdapter2 ? 1500 : 6000);
   }
 }
 
@@ -2312,7 +2387,7 @@ static void handleRoot() {
   String h;
   h.reserve(8000);
   h += F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-         "<title>Element OBD</title><style>"
+         "<title>Honda OBD</title><style>"
          ":root{--bg:#f4f5f7;--card:#fff;--tx:#1d2330;--mu:#5d6676;--ed:#dde1e7;--ac:#0a84c6;--bad:#c62828;--warn:#b26a00}"
          "@media(prefers-color-scheme:dark){:root{--bg:#11151c;--card:#1a2029;--tx:#e6e9ef;--mu:#9aa3b2;--ed:#2c3440;--ac:#2aa8ec;--bad:#ff6b6b;--warn:#f0a63a}}"
          "body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,sans-serif}"
@@ -2321,7 +2396,7 @@ static void handleRoot() {
          ".mu{color:var(--mu)}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--ed);vertical-align:top}"
          "th{color:var(--mu);font-weight:600}.code{font-weight:700;white-space:nowrap}.st{color:var(--bad)}.pe{color:var(--warn)}.cl{color:var(--mu)}"
          "a{color:var(--ac)}.ff{font-size:.88rem;color:var(--mu)}.dd{margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}.dd select,.dd input,.dd button{font:inherit;padding:5px 8px;border:1px solid var(--ed);border-radius:6px;background:var(--bg);color:var(--tx)}.dd button{background:var(--ac);color:#fff;border-color:var(--ac);cursor:pointer}</style></head><body><main>");
-  h += F("<h1>Element OBD</h1><p class='mu'>Saved trouble code history. Firmware v" FW_VERSION " &middot; <a href='/update'>Firmware update</a> &middot; <a href='/api/history'>JSON</a></p>");
+  h += F("<h1>Honda OBD</h1><p class='mu'>Saved trouble code history. Firmware v" FW_VERSION " &middot; <a href='/update'>Firmware update</a> &middot; <a href='/api/history'>JSON</a></p>");
 
   String tags[8];
   int nv = histVehicles(tags, 8);
@@ -2329,7 +2404,8 @@ static void handleRoot() {
   for (int v = 0; v < nv; v++) {
     String key = "dv_" + tags[v];
     unsigned nDrives = prefs.getUShort(key.c_str(), 0);
-    bool honda = vehicleName(tags[v].c_str()).indexOf(PROF_ELEMENT.name) >= 0;
+    String vname = vehicleName(tags[v].c_str());
+    HondaKind honda = vname.indexOf("Honda") < 0 ? NOT_HONDA : vname.indexOf("V6") >= 0 ? HONDA_V6 : HONDA_4CYL;
     int nd = ddLoad(tags[v], ddBuf);
     h += "<div class='card'><h2>" + htmlEscape(vehicleName(tags[v].c_str())) + "</h2><p class='mu'>" + vehIdText(tags[v]) +
          " &middot; " + drivesText(prefs.getUShort(key.c_str(), 0)) + " so far</p>";
@@ -2342,7 +2418,7 @@ static void handleRoot() {
                       : (e.flags & HF_GONE)  ? "Gone (drive " + driveRef(e.clearedDrive, ddBuf, nd) + ")"
                       : (e.flags & HF_STORED) ? String("Stored") : String("Pending");
       h += String("<tr><td class='code ") + cls + "'>" + e.code + "</td><td>" + htmlEscape(dtcFullDescription(e.code, honda));
-      const char *tip = honda ? hondaTip(e.code) : nullptr;
+      const char *tip = hondaTip(e.code, honda);
       if (tip) h += String("<div class='ff'>") + htmlEscape(tip) + "</div>";
       if (e.ff.valid)
         h += String("<div class='ff'>Freeze frame: ") + e.ff.rpm + " rpm, " + e.ff.mph + " mph, coolant " + e.ff.coolF +
@@ -2685,7 +2761,7 @@ static void handleTap(int x, int y) {
 // ------------------------------------------------------------------ setup / loop
 void setup() {
   Serial.begin(115200);
-  Serial.println("\nElement OBD v" FW_VERSION);
+  Serial.println("\nHonda OBD v" FW_VERSION);
 
   for (int p : {LED_R, LED_G, LED_B}) {
     pinMode(p, OUTPUT);
@@ -2717,7 +2793,7 @@ void setup() {
   xptBegin();
   haveAff = prefs.getBytes("aff", touchAff, sizeof(touchAff)) == sizeof(touchAff);
 
-  showMessage("Element OBD", "2007 Honda Element SC  v" FW_VERSION, "Hold the screen now to recalibrate touch");
+  showMessage("Honda OBD", "Element + Accord  v" FW_VERSION, "Hold the screen now to recalibrate touch");
   bool held = true;
   for (int i = 0; i < 15; i++) {  // 1.5 s
     RawTouch p;
@@ -2728,6 +2804,8 @@ void setup() {
 
   haveAdapter = prefs.getBytes("mac", adapterMac, 6) == 6;
   adapterName = prefs.getString("name", "");
+  haveAdapter2 = prefs.getBytes("mac2", adapterMac2, 6) == 6;
+  adapterName2 = prefs.getString("name2", "");
 
   if (!SerialBT.begin("CYD-OBD", true)) {
     showMessage("Bluetooth failed", "Could not start Bluetooth", "", C_BAD);
