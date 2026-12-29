@@ -25,11 +25,12 @@ sets itself up for the car it is plugged into.
 | Tyres assumed | 225/55R18 | 215/60R16 | 225/50R17 | 225/50R17 |
 
 - **Gear display**, worked out from RPM and speed with Honda's published ratios. "-" means no gear matches: clutch in,
-  stopped, or an automatic's torque converter slipping, as when pulling away. Other tyre size: change `revsPerMile` in
-  `src/cars.h`.
+  stopped, or an automatic's torque converter slipping, as when pulling away. On manuals the digit also works as a shift
+  light: amber 500 rpm below the redline, red at it. Other tyre size: change `revsPerMile` in `src/cars.h`.
 - **RPM bar** scaled to the car, red from its redline.
-- **MORE:** current and trip MPG, estimated from the airflow sensor (or manifold pressure if there is none). Check it
-  against a fill-up before trusting it.
+- **MORE:** current and trip MPG, estimated from the airflow sensor (or manifold pressure if there is none). To
+  calibrate at the pump: RESET TRIP at one fill-up, drive as usual, then tap the MPG trip tile at the next fill-up and
+  enter the MPG you got. The correction is saved and applied to both tiles.
 - **Transmission fluid temperature** on the Accord (experimental: Honda Mode 22 PID 2201, worked out by owners of other
   Hondas of that age). Read-only.
 - **READY tab:** emissions readiness monitors, plus miles and warm-ups since the codes were cleared. The verdict
@@ -109,7 +110,7 @@ Photos from the 2006 Hummer H3 (engine idling, one stored misfire code):
 |---|---|
 | **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. The screen is always at full brightness. |
 | **MORE** | Bank 2 fuel trims (V8 only; "n/a" on the H3), transmission temp °F (GM CAN trucks: Mode 22 PID 1940 from the TCM at 7E2, **experimental**), timing advance, MAF g/s, manifold pressure kPa, fuel level %. These are only polled while this page is open. |
-| **CODES** | Codes are read automatically each time the CYD connects, and again with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on. |
+| **CODES** | Codes are read automatically each time the CYD connects, and again with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on, and the CYD refuses while the car is moving. |
 | **LINK** | Detected vehicle and VIN, adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |
 
 **What the vehicle supports:** after connecting, the CYD asks the engine computer which live values it reports (Mode 01 PIDs 00/20/40). Anything it doesn't report shows **n/a** instead of a bogus number and isn't polled.
@@ -144,7 +145,8 @@ Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install
 1. **Touch calibration:** tap the 5 crosshairs. Hold a finger on the screen during startup to redo it later.
 2. **Adapter scan:** with the ELM327 plugged in and the key ON, the CYD scans for 10 s. If exactly one device looks like an OBD adapter it is used automatically. Otherwise, tap yours in the list. The choice is remembered.
 3. It pairs using PIN `1234`, or `0000` on the next try. Disconnect the adapter from your phone first: it accepts one connection at a time.
-4. The first protocol search can take up to 30 s.
+4. The first protocol search can take up to 30 s. The protocol the car answers on is remembered, so later starts skip
+   the search and connect right away.
 
 On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. The Silverado's CAN bus is much faster; the ELM327 clone is then the limit. RPM and speed are polled every other request. PIDs the vehicle doesn't support are skipped and retried once a minute.
 

@@ -39,8 +39,15 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.5"
+#define FW_VERSION "0.5.8-honda.6"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
+
+// Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
+// 0 (the default) sends nothing: begin() leaves the adapter at AT ST 00 (no adapter-side
+// timeout) and the firmware's own 4 s timeout applies. Lower values make the adapter give up
+// on a silent PID sooner, which can speed up polling - but they can also cut off slow or
+// multi-frame replies. If readings start dropping out, put it back.
+#define ELM_REPLY_TIMEOUT_X4MS 0
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
 #define XPT2046_IRQ 36
@@ -426,6 +433,14 @@ static bool getTap(int &x, int &y) {
   return tap;
 }
 
+// Keep a message on screen until a tap, or a few seconds at most: the caller redraws at
+// once afterwards, and a dialog nobody taps must not stall the polling loop.
+static void holdMessage(uint32_t ms = 3000) {
+  int tx, ty;
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms && !getTap(tx, ty)) delay(5);
+}
+
 // ------------------------------------------------------------------ live values
 enum PidId {
   P_RPM, P_SPD, P_ECT, P_IAT, P_VOLT, P_LOAD, P_TPS, P_STFT, P_LTFT,             // GAUGES page
@@ -456,6 +471,8 @@ static float rdIat() { return elm.intakeAirTemp(); }
 // cheap clones get wrong by volts, so that one can be corrected on the LINK page.
 static bool ecuVolts = false;       // set after connecting
 static float voltFactor = 1.0f;     // saved correction for the adapter's reading
+static float mpgFactor = 1.0f;      // saved correction from calibrating at a fill-up
+static char lastProto = 0;          // the protocol the car last answered on (0 = none saved)
 static float rdVolt() { return ecuVolts ? elm.ctrlModVoltage() : elm.batteryVoltage() * voltFactor; }
 static float rdLoad() { return elm.engineLoad(); }
 static float rdTps() { return elm.throttle(); }
@@ -555,6 +572,16 @@ static bool usableTrans() {
 
 // ------------------------------------------------------------------ Hondas: airflow, MPG
 static Trip trip;
+// The trip survives power-off (the CYD is unplugged between drives, and a fill-up check
+// spans several): miles and gallons are saved per car about every mile, and the calibration
+// factor with them. tripCarLoaded keeps a reconnect from reloading over newer RAM data.
+static String tripCarLoaded;
+static double tripSavedMiles = 0;
+static void tripSave() {
+  prefs.putDouble((String("tmi_") + profile->id).c_str(), trip.miles);
+  prefs.putDouble((String("tga_") + profile->id).c_str(), trip.gallons);
+  tripSavedMiles = trip.miles;
+}
 
 static bool haveMaf() { return !notSupported(P_MAF) && !pids[P_MAF].unsupported; }
 
@@ -572,7 +599,10 @@ static bool airflow(float &gps) {
 // Called after each new airflow reading.
 static void tripStep() {
   float gps;
-  if (isHonda() && pids[P_SPD].valid && airflow(gps)) trip.add(millis(), pids[P_SPD].value, gps);
+  if (isHonda() && pids[P_SPD].valid && airflow(gps)) {
+    trip.add(millis(), pids[P_SPD].value, gps);
+    if (trip.miles - tripSavedMiles >= 1.0) tripSave();  // NVS every mile, not every reading
+  }
 }
 
 // RPM and speed every other query; the slower values take turns in between.
@@ -771,6 +801,7 @@ static void drawBigNumber(const Pid &p, int rightX, int maxW, int rounding) {
 // Estimated gear in a box left of the RPM (Hondas only).
 static void drawGear(bool force) {
   static int shown = -1, candidate = 0;
+  static uint16_t shownCol = 0;
   if (!isHonda()) return;
   // RPM and speed are read one after the other, so take a gear only when two looks agree. On a
   // timer, not on new values: at a steady speed the values stop changing.
@@ -780,13 +811,24 @@ static void drawGear(bool force) {
   int g = pids[P_RPM].valid && pids[P_SPD].valid ? carGear(*profile->spec, pids[P_RPM].value, pids[P_SPD].value) : 0;
   bool agreed = g == candidate;
   candidate = g;
-  if (!force && (!agreed || g == shown)) return;
+  // Shift hint (manuals): amber near the redline, red at the rev limiter. The digit takes
+  // the colour with the gear; when no gear matches (a hard pull can step outside the ratio
+  // window between samples) the box border takes it instead, so the hint never disappears
+  // mid-acceleration.
+  float rpm = pids[P_RPM].valid ? pids[P_RPM].value : 0;
+  uint16_t col = C_ACCENT;
+  if (!profile->spec->automatic) {
+    if (rpm >= profile->spec->redline) col = C_BAD;
+    else if (rpm >= profile->spec->redline - 500) col = C_WARN;
+  }
+  if (!force && (!agreed || (g == shown && col == shownCol))) return;
   if (agreed) shown = g;
+  shownCol = col;  // remember what was drawn: a colour change repaints even when the gear holds
   int now = shown > 0 ? shown : 0;
   tft.fillRoundRect(4, 38, 30, 38, 5, C_PANEL);
-  tft.drawRoundRect(4, 38, 30, 38, 5, now ? C_ACCENT : C_EDGE);
+  tft.drawRoundRect(4, 38, 30, 38, 5, col != C_ACCENT ? col : now ? C_ACCENT : C_EDGE);
   tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(now ? C_ACCENT : C_EDGE, C_PANEL);
+  tft.setTextColor(now ? col : C_EDGE, C_PANEL);
   tft.drawString(now ? String(now) : String("-"), 19, 58, 4);
 }
 
@@ -901,8 +943,8 @@ static void updateMpgTiles() {
   last = millis();
   float gps;
   bool ok = pids[P_SPD].valid && airflow(gps);
-  String t[2] = {ok ? String(lroundf(calcMpg(pids[P_SPD].value, gps))) : String("--"),
-                 trip.ready() ? String(trip.mpg(), 1) : String("--")};
+  String t[2] = {ok ? String(lroundf(fminf(calcMpg(pids[P_SPD].value, gps) * mpgFactor, 99.0f))) : String("--"),
+                 trip.ready() ? String(fminf(trip.mpg() * mpgFactor, 99.0f), 1) : String("--")};
   for (int i = 0; i < 2; i++)
     if (t[i] != mpgShown[i]) {
       mpgShown[i] = t[i];
@@ -925,7 +967,8 @@ static void drawMoreStatic() {
     // no room for notes under the third row of tiles
   } else if (isHonda()) {
     tft.drawString(String("MPG is estimated from ") + (haveMaf() ? "the airflow sensor." : "manifold pressure."), 8, y + 20, 2);
-    tft.drawString("Trip starts when the CYD is switched on.", 8, y + 40, 2);
+    if (mpgFactor == 1.0f) tft.drawString("Tap MPG trip to calibrate at a fill-up.", 8, y + 40, 2);
+    else drawFit(String("Calibrated x") + String(mpgFactor, 2) + String(". Tap MPG trip to change."), 8, y + 40, 2, W - 16);
   } else if (isDiesel) tft.drawString("Diesel: no fuel trims. Boost is on GAUGES.", 8, y + 20, 2);
   else if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
   if (profile->gmTransTemp) tft.drawString("Trans temp is GM-specific (experimental).", 8, y + 40, 2);
@@ -2082,7 +2125,15 @@ static void codesTap(int x, int y) {
       }
       return;
     case CV_CONFIRM_CLEAR:
-      if (hit(BTN_CONFIRM, x, y)) clearCodes();
+      if (hit(BTN_CONFIRM, x, y)) {
+        if (pids[P_SPD].valid && pids[P_SPD].value > 3) {  // never clear while rolling
+          codesNote = "The car is moving. Stop first, then clear.";
+          codesView = CV_CURRENT;
+          drawCodesPage();
+          return;
+        }
+        clearCodes();
+      }
       else if (hit(BTN_CANCEL, x, y)) {
         codesView = CV_CURRENT;
         drawCodesPage();
@@ -2288,6 +2339,74 @@ static void adjustVolts() {
   }
   voltFactor = constrain(shown / raw, 0.5f, 1.5f);
   prefs.putUShort("vfac", lroundf(voltFactor * 10000));
+}
+
+// The estimated MPG reads high or low next to the pump: correct it. Two fill-ups: at the
+// first one, RESET TRIP; drive as usual; at the second, enter the MPG you got. The factor
+// is saved and applied to both MPG tiles.
+static void calibrateMpg() {
+  finishPending();
+  if (!trip.ready()) {
+    showMessage("No trip data yet", "Drive the car first, then", "calibrate at the next fill-up.");
+    holdMessage();
+    return;
+  }
+  static const Btn B[7] = {{4, 116, 74, 40}, {83, 116, 74, 40}, {163, 116, 74, 40}, {242, 116, 74, 40},
+                           {4, 186, 100, 40}, {110, 186, 100, 40}, {216, 186, 100, 40}};
+  static const char *const T[7] = {"-0.5", "-0.1", "+0.1", "+0.5", "RESET TRIP", "CANCEL", "SAVE"};
+  static const float STEP[4] = {-0.5f, -0.1f, 0.1f, 0.5f};
+  float actual = trip.mpg() * mpgFactor;  // start from what the screen shows
+  tft.fillScreen(C_BG);
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Calibrate MPG at a fill-up", W / 2, 4, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(String("The trip says ") + String(trip.mpg() * mpgFactor, 1) + " MPG.", W / 2, 34, 2);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("Enter the MPG you actually got", W / 2, 52, 2);
+  tft.drawString("at the pump, then SAVE.", W / 2, 68, 2);
+  for (int i = 0; i < 7; i++) drawButton(B[i], T[i], i == 6 ? C_GOOD : i == 4 ? C_WARN : i == 5 ? C_LABEL : C_TEXT);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("RESET TRIP starts a fresh trip.", W / 2, 164, 2);
+  while (true) {
+    tft.setTextDatum(TC_DATUM);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.setTextPadding(200);
+    tft.drawString(String(actual, 1) + " MPG", W / 2, 84, 4);
+    tft.setTextPadding(0);
+    int i = waitForButton(B, 7, 0);
+    if (i == 5) return;  // CANCEL
+    if (i == 4) {        // RESET TRIP: do it at the fill-up you start from
+      trip.reset();
+      tripSavedMiles = 0;
+      prefs.remove((String("tmi_") + profile->id).c_str());
+      prefs.remove((String("tga_") + profile->id).c_str());
+      mpgShown[0] = mpgShown[1] = "";
+      return;
+    }
+    if (i == 6) break;  // SAVE
+    actual = constrain(actual + STEP[i], 1.0f, 99.0f);
+  }
+  float raw = trip.mpg();
+  if (raw < 3.0f) {  // a trip this short is not a tank
+    showMessage("Trip too short", "Drive a tank's worth before", "calibrating. Trip reset.");
+    trip.reset();
+    tripSavedMiles = 0;
+    prefs.remove((String("tmi_") + profile->id).c_str());
+    prefs.remove((String("tga_") + profile->id).c_str());
+    mpgShown[0] = mpgShown[1] = "";
+    holdMessage();
+    return;
+  }
+  mpgFactor = constrain(actual / raw, 0.5f, 2.0f);
+  prefs.putUShort((String("mpgf_") + profile->id).c_str(), lroundf(mpgFactor * 10000));
+  Serial.printf("MPG calibrated x%.3f\n", mpgFactor);
+  trip.reset();  // calibration done: the tank it measured is behind us
+  tripSavedMiles = 0;
+  prefs.remove((String("tmi_") + profile->id).c_str());
+  prefs.remove((String("tga_") + profile->id).c_str());
+  showMessage("MPG calibrated", String("Factor x") + String(mpgFactor, 3), "Trip reset for the next tank.");
+  holdMessage();
 }
 
 static void drawLinkPage() {
@@ -2514,14 +2633,44 @@ static void tryInit() {
     nextAttempt = 0;
     return;
   }
-  showMessage("Talking to the vehicle", "Finding the OBD protocol...", "(can take up to 30 s the first time)");
-  // payload of 256 chars: room for multi-line trouble code replies
-  if (!elm.begin(SerialBT, false, 4000, '0', 256)) {
+  showMessage("Talking to the vehicle", "Finding the OBD protocol...",
+              lastProto ? "(connecting on the saved protocol)" : "(can take up to 30 s the first time)");
+  // payload of 256 chars: room for multi-line trouble code replies.
+  // With a protocol saved from last time, pin it: begin() then skips the auto search,
+  // which is the part that can take 30 s. The pin is kept only when the car provably
+  // answered on it ("41 00 ..." to Mode 01 PID 00): a clone that echoes a pin it did not
+  // really switch to answers UNABLE TO CONNECT on another car's bus, and pollStep reads
+  // that as key-off, so a kept bad pin would never recover. (Key off, the pin is dropped
+  // and the search runs and fails: the slower old behaviour, but it recovers.)
+  bool beginOk = elm.begin(SerialBT, false, 4000, lastProto ? lastProto : '0', 256);
+  if (beginOk && lastProto) {
+    uint8_t b[4];
+    int8_t s = elm.sendCommand_Blocking("0100");
+    bool proved = s == ELM_SUCCESS && payloadBytes(elm.payload, b, sizeof(b)) >= 2 && b[0] == 0x41 && b[1] == 0x00;
+    if (!proved) {
+      Serial.printf("Saved protocol %c did not answer, searching again\n", lastProto);
+      free(elm.payload);  // begin() mallocs it; freeing keeps the retry from leaking
+      elm.payload = nullptr;
+      beginOk = elm.begin(SerialBT, false, 4000, '0', 256);
+    }
+  } else if (!beginOk && lastProto) {
+    free(elm.payload);  // the adapter refused the pin outright: one retry on auto
+    elm.payload = nullptr;
+    beginOk = elm.begin(SerialBT, false, 4000, '0', 256);
+  }
+  if (!beginOk) {
     Serial.println("ELM init failed");
     showConnectProblem("No answer from vehicle", "Adapter is connected. Turn the key ON", "(engine running is best). Retrying...");
     nextAttempt = millis() + 6000;
     return;
   }
+#if ELM_REPLY_TIMEOUT_X4MS
+  {
+    char st[8];
+    snprintf(st, sizeof(st), "AT ST %02d", ELM_REPLY_TIMEOUT_X4MS);
+    elm.sendCommand_Blocking(st);  // ignored by adapters that do not support it
+  }
+#endif
   elmVersion = askElm("ATI");
   String dpn = askElm("ATDPN");  // e.g. "A2": auto-detected, protocol 2
   for (int i = 0; i < 3; i++) {  // clones sometimes garble a reply: believe it when two agree
@@ -2535,6 +2684,18 @@ static void tryInit() {
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
   showMessage("Talking to the vehicle", "Reading the VIN...", protoText);
   detectVehicle(pc);
+  if (tripCarLoaded != profile->id) {  // first look at this car this power-up: load its saved trip
+    if (tripCarLoaded.length()) {      // leaving another car: keep its trip current in NVS
+      prefs.putDouble((String("tmi_") + tripCarLoaded).c_str(), trip.miles);
+      prefs.putDouble((String("tga_") + tripCarLoaded).c_str(), trip.gallons);
+    }
+    tripCarLoaded = profile->id;
+    trip.miles = prefs.getDouble((String("tmi_") + profile->id).c_str(), 0);
+    trip.gallons = prefs.getDouble((String("tga_") + profile->id).c_str(), 0);
+    trip.last = 0;  // the parked gap is not driving
+    tripSavedMiles = trip.miles;
+    mpgFactor = prefs.getUShort((String("mpgf_") + profile->id).c_str(), 10000) / 10000.0f;
+  }
   showMessage("Talking to the vehicle", "Checking what it reports...", profile->name);
   readSupportedPids();
   identifyWithoutVin();
@@ -2550,6 +2711,10 @@ static void tryInit() {
   lastEcuOk = millis();
   ecuNoAnswer = false;
   timeoutsInRow = 0;
+  if (pc >= '1' && pc <= '9' && pidMapKnown) {  // remember the protocol that worked: skip the search next time
+    lastProto = pc;
+    prefs.putUChar("proto", pc);
+  }
   state = ST_RUN;
   drawPage();
 }
@@ -3096,6 +3261,9 @@ static void handleTap(int x, int y) {
       calibrateTouch();
       drawPage();
     }
+  } else if (page == PG_MORE && isHonda() && hit({MPG_TILES[1].x, MPG_TILES[1].y, TILE_W, TILE_H}, x, y)) {
+    calibrateMpg();
+    drawPage();
   }
 }
 
@@ -3128,6 +3296,7 @@ void setup() {
   invertColours = prefs.getBool("inv", false);
   flipped = prefs.getBool("flip", false);
   voltFactor = prefs.getUShort("vfac", 10000) / 10000.0f;
+  lastProto = prefs.getUChar("proto", 0);  // the trip and its factor load per car, once the car is known
   applyDisplay();
   setBacklight();
   histLoad();

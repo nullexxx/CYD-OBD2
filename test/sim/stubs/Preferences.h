@@ -14,6 +14,8 @@ struct Preferences {
   uint16_t getUShort(const char *k, uint16_t d) { getBytes(k, &d, 2); return d; }
   void putUChar(const char *k, uint8_t v) { putBytes(k, &v, 1); }
   uint8_t getUChar(const char *k, uint8_t d) { getBytes(k, &d, 1); return d; }
+  void putDouble(const char *k, double v) { chk(k); putBytes(k, &v, sizeof(double)); }
+  double getDouble(const char *k, double d) { getBytes(k, &d, sizeof(double)); return d; }
   void putBool(const char *k, bool v) { putUChar(k, v); }
   bool getBool(const char *k, bool d) { return getUChar(k, d); }
 };

@@ -102,6 +102,7 @@ struct Trip {
     miles += mph * dt / 3.6e6;
     gallons += airGps * dt / 1000.0 / AIR_G_PER_GAL;
   }
+  void reset() { miles = 0; gallons = 0; last = 0; }
   bool ready() const { return miles >= 0.2 && gallons > 0; }
   float mpg() const { return gallons > 0 ? (float)fmin(miles / gallons, 99.0) : 0; }
 };

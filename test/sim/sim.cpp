@@ -86,6 +86,9 @@ struct Car {
   const CarSpec *spec = &SPEC_ELEMENT;
   int atfC = 0;                 // transmission fluid, 0 = no automatic
   std::string header = "DB33F1";
+  char pinned = 0;              // the protocol the adapter is actually set to (0 = auto/search)
+  bool pinUnable = false;       // a wrong pin gets UNABLE TO CONNECT (a clone) instead of NO DATA
+  int autoSearches = 0;         // "AT SP A0" seen: the 30 s search the pin is meant to skip
   std::vector<std::string> log;
 } car;
 
@@ -173,16 +176,27 @@ static std::string rawCan(const std::string &c) {
   return b + r.substr(0, 12) + "\r";
 }
 static std::string elm327(std::string c) {
-  if (c == "ATZ" || c == "ATI") return "ELM327 v1.5\r";
+  if (c == "ATZ") { car.pinned = 0; return "ELM327 v1.5\r"; }
+  if (c == "ATI") return "ELM327 v1.5\r";
   if (c == "ATRV") { char b[12]; snprintf(b, 12, "%.1fV\r", car.engineOn ? car.adapterV : 12.4f); return b; }
   if (c == "ATDPN" && car.wrongDpn > 0) { car.wrongDpn--; return "A3\r"; }
   if (c == "ATCAF0" || c == "ATCAF1") { car.caf = c.back() == '1'; return "OK\r"; }
-  if (c == "ATDPN") return std::string("A") + car.proto + "\r";
+  if (c == "ATDPN") return std::string("A") + (car.pinned ? car.pinned : car.proto) + "\r";
   if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
+  if (c.rfind("ATTP", 0) == 0 || c.rfind("ATSP", 0) == 0) {  // pin a protocol, or set auto and search
+    if (c == "ATSPA0") car.autoSearches++;
+    char p = c.back();
+    car.pinned = p == '0' ? 0 : p;
+    return "OK\r";
+  }
+  if (c == "ATD") { car.pinned = 0; return "OK\r"; }
   if (c.rfind("AT", 0) == 0) return "OK\r";
   car.log.push_back(c);
   if (!car.caf) return rawCan(c);
   if (!car.keyOn) return "UNABLE TO CONNECT\r";
+  // Pinned to a protocol this car does not use: an honest adapter hears nothing, and a
+  // clone that never really switched answers UNABLE TO CONNECT (pollStep reads that as key-off).
+  if (car.pinned && car.pinned != car.proto) return car.pinUnable ? "UNABLE TO CONNECT\r" : "NO DATA\r";
   int svc = strtol(c.substr(0, 2).c_str(), nullptr, 16);
   if (c == "222201") {  // Honda ATF: 29-bit cars want the transmission computer's own address
     if (!car.atfC || (car.proto == '7') != (car.header == "DA1DF1") && car.header != "7E1") return "NO DATA\r";
@@ -265,19 +279,24 @@ static void run(uint32_t ms) { uint32_t t = millis(); while (millis() - t < ms) 
 static bool sees(const char *s) { for (auto &t : tft.texts) if (t.find(s) != t.npos) return true; return false; }
 static bool asked(const char *c) { for (auto &l : car.log) if (l.rfind(c, 0) == 0) return true; return false; }
 // The gear on the screen, read back from the last text drawn in the box's position.
+// The digit can be cyan, amber or red (shift hint near the redline): try all three.
+// The box border takes the digit's colour too (the shift hint also colours the border when
+// no gear matches), so for a shown digit the border and the digit are always the same colour.
 static int gearShown() {
   int g = 0;
   std::vector<uint16_t> now(38 * 30);
   for (int j = 0; j < 38; j++) for (int i = 0; i < 30; i++) now[j * 30 + i] = tft.px[(38 + j) * 320 + 4 + i];
   TFT_eSPI keep = tft;
-  for (int k = 1; k <= 5; k++) {
-    tft.setTextDatum(MC_DATUM); tft.setTextColor(C_ACCENT, C_PANEL);
-    tft.fillRoundRect(4, 38, 30, 38, 5, C_PANEL); tft.drawRoundRect(4, 38, 30, 38, 5, C_ACCENT);
-    tft.drawString(String(k), 19, 58, 4);
-    bool same = true;
-    for (int j = 0; j < 38; j++) for (int i = 0; i < 30; i++) same &= now[j * 30 + i] == tft.px[(38 + j) * 320 + 4 + i];
-    if (same) g = k;
-  }
+  const uint16_t cols[3] = {C_ACCENT, C_WARN, C_BAD};
+  for (int k = 1; k <= 5; k++)
+    for (uint16_t col : cols) {
+      tft.setTextDatum(MC_DATUM); tft.setTextColor(col, C_PANEL);
+      tft.fillRoundRect(4, 38, 30, 38, 5, C_PANEL); tft.drawRoundRect(4, 38, 30, 38, 5, col);
+      tft.drawString(String(k), 19, 58, 4);
+      bool same = true;
+      for (int j = 0; j < 38; j++) for (int i = 0; i < 30; i++) same &= now[j * 30 + i] == tft.px[(38 + j) * 320 + 4 + i];
+      if (same) g = k;
+    }
   tft = keep;
   return g;
 }
@@ -350,6 +369,10 @@ int main() {
   shot("gauges");
   drive(2, 55, 60); run(4000); shot("gauges-redline");
   check(gearShown() == 2 && tft.px[110 * 320 + 20] == C_BAD, "past 6500 rpm in 2nd: red bar");
+  drive(2, 50, 60); run(4000);
+  bool amber = false;
+  for (int j = 0; j < 38; j++) for (int i = 0; i < 30; i++) amber |= tft.px[(38 + j) * 320 + 4 + i] == C_WARN;
+  check(gearShown() == 2 && amber, "6100 rpm in 2nd: gear digit amber (shift hint)");
   drive(0, 30, 3); run(4000); check(gearShown() == 0, "clutch in at 30 mph: no gear");
   for (int g = 1; g <= 5; g++) { drive(g, 12 * g, 8); run(3000); check(gearShown() == g, "Element: screen shows gear " + std::to_string(g)); }
   drive(5, 65, 24); run(3000); trip = Trip(); run(60000);
@@ -358,6 +381,16 @@ int main() {
   check(asked("0110") && !pids[P_MAF].unsupported, "airflow sensor used for MPG");
   check(!asked("221940"), "no GM transmission requests sent");
   check(!asked("0108") && !asked("0109"), "bank 2 fuel trims never asked for");
+
+  // ---- MPG calibration at a fill-up: tap the MPG trip tile, five +0.5 taps, then SAVE
+  tab(PG_MORE); run(1000);
+  float tripBefore = trip.mpg();
+  tapWhen = "SAVE"; tapX = 279; tapY = 136; tapN = 5; tapThenX = 266; tapThenY = 206;
+  tap(160, MPG_TILES[1].y + 26); run(5000);
+  check(mpgFactor > 1.07 && mpgFactor < 1.10, "fill-up calibration: +2.5 MPG on a " + std::to_string(tripBefore) + " trip = x" + std::to_string(mpgFactor));
+  check(prefs.getUShort("mpgf_ELEM", 0) == lroundf(mpgFactor * 10000), "calibration saved for the Element");
+  check(!trip.ready(), "calibration done: the measured tank is reset, ready for the next one");
+  prefs.remove("mpgf_ELEM"); mpgFactor = 1.0f; trip = Trip();
 
   // ---- readiness
   tab(PG_READY); run(1500); shot("ready-ok");
@@ -374,9 +407,13 @@ int main() {
   check(ready.mil && sees("Check engine light is ON"), "READY says the light would fail it");
 
   // clear: refused with the engine running, works with it off
+  car.mph = 0; run(4000);
   tab(PG_CODES); tap(B3[2].x + 50, 218); tap(BTN_CONFIRM.x + 60, 218); run(3000);
   check(car.stored.size() == 3 && codesError, "clearing refused while the engine runs, and it says so");
-  car.engineOn = false; car.mph = 0;
+  car.engineOn = false; car.mph = 15; run(4000);
+  tab(PG_CODES); tap(B3[2].x + 50, 218); tap(BTN_CONFIRM.x + 60, 218); run(2000);
+  check(car.stored.size() == 3 && sees("The car is moving"), "clearing refused while the car moves");
+  car.mph = 0; run(4000);
   tap(B3[2].x + 50, 218); tap(BTN_CONFIRM.x + 60, 218); run(3000);
   check(car.stored.empty() && dtcCount == 0 && histCount == 4, "engine off: cleared, history keeps all 4");
   tab(PG_READY); run(1500); shot("ready-after-clear");
@@ -497,6 +534,23 @@ int main() {
   car.atfC = 0; car.vin = "1GCRCSE0XBZ000000"; car.proto = '6'; car.log.clear(); boot(); tab(PG_MORE); run(6000);
   check(profile == &PROF_SILVERADO && asked("221940"), "a Silverado is still recognised as one");
   tab(PG_GAUGES); run(3000); shot("other-car");
+
+  // ---- protocol memory: a saved pin skips the 30 s search, and a pin the car does not
+  // answer on is dropped instead of locking the firmware out
+  car.pinUnable = false; car.proto = '6'; car.keyOn = true; car.engineOn = true;
+  car.vin = "5J6YH18907L000000"; car.spec = &SPEC_ELEMENT; car.atfC = 0; car.stored.clear(); car.pending.clear();
+  prefs.putUChar("proto", '6'); car.autoSearches = 0; drive(3, 38, 11); boot();
+  check(state == ST_RUN && car.autoSearches == 0, "saved protocol that answers: pinned, no search");
+  prefs.putUChar("proto", '5'); car.autoSearches = 0; boot();
+  check(state == ST_RUN && car.autoSearches >= 1 && prefs.getUChar("proto", 0) == '6',
+        "wrong saved pin: the search runs and the car's own protocol is saved");
+  car.pinUnable = true; prefs.putUChar("proto", '5'); car.autoSearches = 0; boot(); run(10000);
+  check(state == ST_RUN && pids[P_RPM].valid, "a clone answering UNABLE on a wrong pin: recovers instead of locking out");
+  car.pinUnable = false;
+  car.keyOn = false; prefs.putUChar("proto", '6'); boot(); run(8000);
+  check(!pids[P_RPM].valid, "key off on a saved pin: no false connection");
+  car.keyOn = true; drive(3, 38, 11); run(25000);
+  check(state == ST_RUN && pids[P_RPM].valid, "key back on: connects again");
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));
   ::printf("\n%d passed, %d failed\n", passed, failed);
