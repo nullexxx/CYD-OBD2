@@ -1,54 +1,123 @@
-// WiFi, web server, OTA and LVGL: present so main.cpp compiles. Only WebServer::send does anything.
+// WiFi, web server, DNS, OTA and the phone portal: present so main.cpp compiles. The
+// sim's WiFi/WebServer/DNS/OTA stubs are driven by the test (simWifi, simOta); the
+// WebServer records the body it sends so tests can check the pages the portal serves.
 #pragma once
 #include <Arduino.h>
 struct IPAddress { String toString() { return "192.168.1.50"; } };
-struct WiFiClass { String SSID() { return "HomeWiFi"; } IPAddress localIP() { return {}; } };
+
+// ---- the simulated WiFi stack (test/sim/sim.cpp drives these)
+typedef enum {
+  WL_NO_SHIELD = 255,
+  WL_IDLE_STATUS = 0,
+  WL_NO_SSID_AVAIL = 1,
+  WL_SCAN_COMPLETED = 2,
+  WL_CONNECTED = 3,
+  WL_CONNECT_FAILED = 4,
+  WL_CONNECTION_LOST = 5,
+  WL_DISCONNECTED = 6,
+} wl_status_t;
+#define WIFI_SCAN_RUNNING (-1)
+#define WIFI_SCAN_FAILED (-2)
+enum { WIFI_MODE_NULL = 0, WIFI_MODE_STA = 1, WIFI_MODE_AP = 2, WIFI_MODE_APSTA = 3 };
+#define WIFI_OFF WIFI_MODE_NULL
+#define WIFI_STA WIFI_MODE_STA
+#define WIFI_AP WIFI_MODE_AP
+#define WIFI_AP_STA WIFI_MODE_APSTA
+
+struct SimWifi {
+  wl_status_t status = WL_DISCONNECTED;
+  bool apUp = false;            // the setup AP is serving
+  int scanResult = 0;           // networks found, once the scan completes (negative = failed)
+  std::vector<std::pair<std::string, int>> scanNets;  // SSID, RSSI
+  std::vector<std::string> connects;                  // SSIDs WiFi.begin() was called with, in order
+  int reconnects = 0;
+  int radioResets = 0;          // mode OFF -> STA cycles
+  bool softAPCalled = false;
+  std::string apSsid, apPass;
+};
+extern SimWifi simWifi;
+
+struct WiFiClass {
+  String SSID() { return "HomeWiFi"; }
+  IPAddress localIP() { return {}; }
+  IPAddress softAPIP() { IPAddress ip; return ip; }
+  wl_status_t status() { return simWifi.status; }
+  bool softAP(const char *ssid, const char *pass = nullptr, int = 1, int = 0, int = 4) {
+    simWifi.softAPCalled = true;
+    simWifi.apSsid = ssid ? ssid : "";
+    simWifi.apPass = pass ? pass : "";
+    simWifi.apUp = true;
+    return true;
+  }
+  bool softAPdisconnect(bool) { simWifi.apUp = false; return true; }
+  bool mode(int m) { if (m == WIFI_MODE_NULL) simWifi.radioResets++; return true; }
+  bool disconnect(bool = false) { return true; }
+  bool reconnect() { simWifi.reconnects++; return true; }
+  void setHostname(const char *) {}
+  int16_t scanNetworks(bool = false, bool = false, bool = false, uint32_t = 300) { return 0; }
+  int16_t scanComplete() { return simWifi.scanResult; }
+  void scanDelete() {}
+  String SSID(int i) { return i < (int)simWifi.scanNets.size() ? String(simWifi.scanNets[i].first) : String(); }
+  int8_t RSSI(int i) { return i < (int)simWifi.scanNets.size() ? (int8_t)simWifi.scanNets[i].second : 0; }
+  wl_status_t begin(const char *ssid, const char * = nullptr, int = 0) {
+    simWifi.connects.push_back(ssid ? ssid : "");
+    return WL_IDLE_STATUS;
+  }
+};
 extern WiFiClass WiFi;
-enum { HTTP_POST };
+
+enum { HTTP_GET = 0, HTTP_POST = 1, HTTP_ANY = 2 };
 struct WebServer {
   String body;
+  int method = HTTP_GET;
+  int begins = 0, stops = 0;  // listener toggles: only one server may listen at a time
+  std::map<std::string, String> args;
+  std::vector<std::pair<std::string, std::function<void()>>> routes;  // for the tests to drive
   WebServer(int) {}
-  void on(const char *, std::function<void()>) {}
-  void on(const char *, int, std::function<void()>) {}
-  void begin() {}
+  void on(const char *u, std::function<void()> fn) { routes.push_back({u, fn}); }
+  void on(const char *u, int, std::function<void()> fn) { routes.push_back({u, fn}); }
+  void begin() { begins++; }
+  void stop() { stops++; }
   void handleClient() {}
   void send(int, const char * = "", const String &b = "") { body = b; }
   void sendHeader(const char *, const char *) {}
-  bool hasArg(const char *) { return false; }
-  String arg(const char *) { return ""; }
+  bool hasArg(const char *k) { return args.count(k); }
+  String arg(const char *k) { return args.count(k) ? args[k] : String(); }
 };
+
+struct DNSServer {
+  bool started = false;
+  bool start(uint16_t, const char *, IPAddress) { started = true; return true; }
+  void stop() { started = false; }
+  void processNextRequest() {}
+};
+
 struct MDNSClass { bool begin(const char *) { return true; } void addService(const char *, const char *, int) {} };
 extern MDNSClass MDNS;
+
+// ---- the simulated OTA slots (test/sim/sim.cpp drives these)
+struct SimOta {
+  int runningSlot = 0;      // 0 = app0, 1 = app1
+  int bootSlot = -1;        // the slot esp_ota_set_boot_partition() picked (-1 = none)
+  bool restartRequested = false;
+};
+extern SimOta simOta;
+struct esp_partition_t { const char *label; uint32_t address; };
+typedef int esp_err_t;
+#define ESP_OK 0
+inline const esp_partition_t *esp_ota_get_running_partition() {
+  static esp_partition_t p0{"app0", 0x10000}, p1{"app1", 0x200000};
+  return simOta.runningSlot == 0 ? &p0 : &p1;
+}
+inline const esp_partition_t *esp_ota_get_next_update_partition(const esp_partition_t *) {
+  static esp_partition_t p0{"app0", 0x10000}, p1{"app1", 0x200000};
+  return simOta.runningSlot == 0 ? &p1 : &p0;
+}
+inline esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { simOta.bootSlot = p->address == 0x10000 ? 0 : 1; return ESP_OK; }
+
 struct ElegantOTAClass { void begin(WebServer *) {} void loop() {} void onStart(std::function<void()>) {} void onEnd(std::function<void(bool)>) {} };
 extern ElegantOTAClass ElegantOTA;
 #define ESP_BT_CONTROLLER_STATUS_IDLE 0
 #define ESP_BT_MODE_BTDM 0
 inline int esp_bt_controller_get_status() { return 0; }
 inline void esp_bt_controller_mem_release(int) {}
-struct lv_color_t { uint16_t full; };
-struct lv_area_t { int x1, y1, x2, y2; };
-struct lv_disp_draw_buf_t {};
-struct lv_disp_drv_t { int hor_res, ver_res; void (*flush_cb)(lv_disp_drv_t *, const lv_area_t *, lv_color_t *); lv_disp_draw_buf_t *draw_buf; };
-struct lv_indev_data_t { int state; struct { int x, y; } point; };
-struct lv_indev_drv_t { int type; void (*read_cb)(lv_indev_drv_t *, lv_indev_data_t *); };
-enum { LV_INDEV_STATE_PR, LV_INDEV_STATE_REL, LV_INDEV_TYPE_POINTER };
-inline void lv_disp_flush_ready(lv_disp_drv_t *) {}
-inline void lv_init() {}
-inline void lv_disp_draw_buf_init(lv_disp_draw_buf_t *, void *, void *, size_t) {}
-inline void lv_disp_drv_init(lv_disp_drv_t *) {}
-inline void lv_disp_drv_register(lv_disp_drv_t *) {}
-inline void lv_indev_drv_init(lv_indev_drv_t *) {}
-inline void lv_indev_drv_register(lv_indev_drv_t *) {}
-inline int lv_scr_act() { return 0; }
-inline int lv_color_black() { return 0; }
-inline void lv_obj_set_style_bg_color(int, int, int) {}
-inline void lv_obj_invalidate(int) {}
-inline void lv_timer_handler() {}
-inline uint32_t lv_obj_get_child_cnt(int) { return 0; }
-struct TouchWifiProvisioner {
-  static std::vector<int> savedNetworks() { return {1}; }
-  static void setOnDisconnected(std::function<void()>) {}
-  static void begin(int, const char *, std::function<void(const String &)>) {}
-  static void openPicker(std::function<void()>) {}
-  static void loop() {}
-};

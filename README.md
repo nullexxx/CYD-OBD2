@@ -7,7 +7,8 @@ sets itself up for the car it is plugged into.
 
 > **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects, reads live
 > values (~13 readings/s), reads the VIN and identifies the car from it, learns the engine's CAN address, and the
-> by-hand long-reply read works (engine running). Driving features (gauge accuracy, trip, range), code read/clear and
+> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.15)
+> are new and only tested in the simulator so far. Driving features (gauge accuracy, trip, range), code read/clear and
 > the Accord are so far only tested in the simulator (`test/sim`).
 
 | | |
@@ -144,13 +145,17 @@ The dot at the top right is green when data is arriving, amber when the adapter 
 Bring the CYD into the house to read its saved code history on your phone or computer, or to update it.
 
 - **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it after two full rounds of connection tries (a round walks six ways in: open/locked, SDP/discovered channel, both PINs — the screen lists what each way saw), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. **RETRY** gives it another round. Bluetooth is shut down and WiFi starts in home mode.
-- **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.7.2, pinned by
-  commit). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to
-  5 networks. The **WIFI** button on the home screen opens the picker again.
+- **WiFi setup:** from your phone, no on-screen keyboard. With nothing saved, the CYD opens a WPA2-protected hotspot
+  (**Honda-OBD-Setup**, password on the screen); join it and your phone is offered a setup page at
+  `http://192.168.4.1` that scans for networks and takes your home WiFi's name and password. The CYD remembers up to
+  5 networks (the same storage the old on-screen picker used, so an update keeps them) and tries them strongest-first.
+  If none of them joins, the screen says so and waits. The **WIFI** button on the home screen retries the list, or
+  opens the setup page when nothing is saved. The WiFi radio is never touched while driving or dongle-connected — it
+  only comes up in home mode.
 - **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
-- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
-- **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the vehicle again.
+- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept. **Previous firmware** on the same page (`/rollback`) boots the other OTA slot, so a bad update can be undone from a phone without USB. Neither is offered while the setup hotspot is up.
+- **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If WiFi never joins, the home screen waits; **WIFI** retries.
 - **Display settings** (on the web page): **Invert colours** (for a panel that shows a negative picture) and **Rotate 180°** (USB on the left; touch follows, no recalibration needed). They take effect at once and are remembered.
 
 Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install a new version while the current one runs.
@@ -175,8 +180,8 @@ pio run -e cyd -t upload
 
 Prebuilt `cyd` binaries are in `bin/`. On Windows, `.\flash.ps1` finds the CH340 port and flashes them with esptool.
 
-Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, TouchWifiProvisioner 1.7.2 (pinned by commit) with
-`lvgl/lvgl@8.4.0` (`src/lv_conf.h` is trimmed to what the picker uses), ElegantOTA. Trouble codes are parsed by this
+Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, ElegantOTA (pinned by commit). The WiFi setup
+portal is built in — no extra libraries. Trouble codes are parsed by this
 project rather than by ELMduino, because ELMduino's parser assumes the CAN reply layout and misreads J1850 replies.
 
 ## Power

@@ -31,15 +31,15 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <ElegantOTA.h>
-#include <lvgl.h>
-#include <TouchWifiProvisioner.h>
+#include <esp_ota_ops.h>
 #include "esp_bt.h"
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.14"
+#define FW_VERSION "0.5.8-honda.15"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -1560,9 +1560,13 @@ static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending);
 // Returns whether the list came through complete: a reply cut short by the adapter is
 // retried by hand, and if that fails too the caller must not treat the list as authoritative
 // (a stored code missing from a short list would otherwise be marked "Gone" in the history).
+// A reply that is not a code list at all (7F 07 78 "response pending", or garbage) counts
+// as nothing came through, for the same reason.
 static bool parseDtcReply(const char *payload, uint8_t svc, bool pending) {
   uint8_t b[128];
-  int missing = parseDtcBytes(b, payloadBytes(payload, b, sizeof(b)), svc, pending);
+  int n0 = payloadBytes(payload, b, sizeof(b));
+  if (n0 < 2 || b[0] != svc) return false;
+  int missing = parseDtcBytes(b, n0, svc, pending);
   if (missing) {
     int n = longReply(svc == 0x43 ? "03" : "07", engAddr, b, sizeof(b));  // get the rest ourselves
     if (n < 2 || b[0] != svc) return false;  // the by-hand read brought nothing: still incomplete
@@ -1985,7 +1989,7 @@ static void readCodes(bool show = true) {
     pendingReadOk = s == ELM_NO_DATA;  // nothing pending: complete by definition
     if (s == ELM_SUCCESS) {
       pendingReadOk = parseDtcReply(elm.payload, 0x47, true);
-      if (!pendingReadOk) codesNote = "The pending list was cut short: saved codes were not marked gone.";
+      if (!pendingReadOk) codesNote = "Pending list cut short. Try engine running.";
     }
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
@@ -1995,8 +1999,7 @@ static void readCodes(bool show = true) {
     for (int i = 0; i < dtcCount; i++) nStored += !dtcs[i].pending;
     bool anyStored = nStored > 0;
     if (nStored < milCount) {  // some clone adapters pass on only the first two codes
-      codesNote = String("Car has ") + milCount + " codes, adapter only passed on " + nStored +
-                  ". Try with the engine running.";
+      codesNote = String("Got ") + nStored + " of " + milCount + " codes. Try engine running.";
       codesShort = true;
       pendingReadOk = false;  // so don't mark the missing ones as gone
     }
@@ -3087,39 +3090,50 @@ static void tryInit() {
 // ------------------------------------------------------------------ home mode (WiFi)
 // When the adapter can't be reached (the CYD was brought into the house) or WIFI is
 // tapped: Bluetooth is shut down for good (memory handed to WiFi), WiFi joins a saved
-// network or shows the TouchWifiProvisioner picker, and a web page at
-// http://cyd-obd2.local shows the saved code history. /update takes firmware over WiFi.
-// Going back to truck mode = restart (TRUCK MODE button, or just power it in the truck).
+// network and a web page at http://honda-obd.local shows the saved code history; /update
+// takes firmware over WiFi and /rollback boots the previous firmware slot. WiFi is only
+// ever up in home mode - the radio is never touched while driving or dongle-connected.
+// Going back to truck mode = tap VEHICLE, or just power it in the truck.
 static WebServer web(80);
-static bool homeLvReady = false;
+static WebServer portalWeb(80);  // the setup form alone: it is the only listener while the AP is up
 static bool homeWifiUp = false;
-static bool homeServicesUp = false;
-static bool homePickerOpen = false;
 static bool homeOtaRunning = false;
-static uint32_t homeSince = 0;
-static uint32_t homeLastTouch = 0;
-static lv_disp_draw_buf_t lvDrawBuf;
-static lv_color_t lvPixels[320 * 10];
 
-static void lvFlush(lv_disp_drv_t *disp, const lv_area_t *a, lv_color_t *colors) {
-  uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
-  tft.setSwapBytes(true);
-  tft.pushImage(a->x1, a->y1, w, h, (uint16_t *)&colors->full);  // respects the 3.5" viewport
-  tft.setSwapBytes(false);
-  lv_disp_flush_ready(disp);
-}
-
-static void lvTouch(lv_indev_drv_t *, lv_indev_data_t *data) {
-  int x, y;
-  if (touchXY(x, y)) {
-    data->state = LV_INDEV_STATE_PR;
-    data->point.x = x;
-    data->point.y = y;
-    homeLastTouch = millis();
-  } else {
-    data->state = LV_INDEV_STATE_REL;
-  }
-}
+// ---- WiFi setup: no on-screen keyboard any more. With no saved network (or none that
+// answers), the CYD becomes a WPA2-protected hotspot ("Honda-OBD-Setup"); a phone joining
+// it is redirected to a form that scans for networks and takes the home WiFi's name and
+// password. Everything is served from a small HTML page; the scan runs in the background
+// so the form polls for results. Networks are stored in the same NVS keys the old
+// TouchWifiProvisioner picker used ("wifiprov": n, s0..s4, p0..p4), so a network entered
+// before the swap keeps working and a swap back keeps these.
+//
+// The same saved networks are tried with the same order the picker used (strongest first,
+// fallthrough, 15 s per network, fast-fail on wrong password / not found). The AP itself
+// only opens when nothing is saved at all (first run); after that a failed round just
+// waits on screen, and tapping WIFI retries the list or opens the setup page - so the
+// hotspot never appears by itself while the CYD sits somewhere it shouldn't be set up.
+static const char *AP_SSID = "Honda-OBD-Setup";
+static const char *AP_PASS = "hondaobd";  // the AP's own password: the form carries the home WiFi's, so an open AP would expose it
+static const unsigned long PORTAL_CONNECT_TIMEOUT_MS = 15000;  // one network's turn
+static const unsigned long PORTAL_FAIL_FAST_MS = 1500;         // wrong password / not found: don't wait the full turn
+static const uint32_t PORTAL_SCAN_MS_PER_CHAN = 600;           // a full scan needs 6-7 s; 300 ms races the driver's hidden timeout
+static const int PORTAL_MAX_EMPTY_SCANS = 3;                   // a scan that "succeeds" with nothing is retried
+static const int PORTAL_MAX_SAVED = 5;                         // how many networks a form may save (the picker's number)
+static DNSServer dns;
+static bool portalActive = false;     // the setup AP is up and serving
+static int portalScanLeft = 0;        // empty-scan retries still allowed
+static String portalStatus;           // one line of progress for the screen
+static uint8_t portalCand = 0;        // saved network being tried (0 = none)
+static uint8_t portalRoundN = 0;      // saved-network turns left in this round (0 = round over)
+static uint32_t portalTryAt = 0;      // when the current attempt started
+static wl_status_t portalLastStatus = (wl_status_t)255;
+static int portalScanN = 0;           // networks the scan found
+static String portalScanSsid[16];
+static int portalScanRssi[16];
+static int portalSavedN = 0;          // saved networks when the last round started
+static String portalSavedSsid[10];
+static String portalSavedPw[10];
+static bool portalRounds = false;     // a saved-networks round is in progress
 
 static String htmlEscape(const String &s) {
   String o;
@@ -3253,7 +3267,7 @@ static void handleRoot() {
          ".mu{color:var(--mu)}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--ed);vertical-align:top}"
          "th{color:var(--mu);font-weight:600}.code{font-weight:700;white-space:nowrap}.st{color:var(--bad)}.pe{color:var(--warn)}.cl{color:var(--mu)}"
          "a{color:var(--ac)}.ff{font-size:.88rem;color:var(--mu)}.dd{margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}.dd select,.dd input,.dd button{font:inherit;padding:5px 8px;border:1px solid var(--ed);border-radius:6px;background:var(--bg);color:var(--tx)}.dd button{background:var(--ac);color:#fff;border-color:var(--ac);cursor:pointer}</style></head><body><main>");
-  h += F("<h1>Honda OBD</h1><p class='mu'>Saved trouble code history. Firmware v" FW_VERSION " &middot; <a href='/update'>Firmware update</a> &middot; <a href='/api/history'>JSON</a></p>");
+  h += F("<h1>Honda OBD</h1><p class='mu'>Saved trouble code history. Firmware v" FW_VERSION " &middot; <a href='/update'>Firmware update</a> &middot; <a href='/rollback'>Previous firmware</a> &middot; <a href='/api/history'>JSON</a></p>");
 
   String tags[8];
   int nv = histVehicles(tags, 8);
@@ -3359,8 +3373,7 @@ static void handleSettings() {
   prefs.putBool("inv", invertColours);
   prefs.putBool("flip", flipped);
   applyDisplay();
-  if (homePickerOpen) lv_obj_invalidate(lv_scr_act());
-  else drawHome();
+  drawHome();
   web.sendHeader("Location", "/");
   web.send(303);
 }
@@ -3389,7 +3402,7 @@ static void handleJson() {
   web.send(200, "application/json", j);
 }
 
-static const Btn HOME_BTNS[3] = {{4, 200, 100, 36}, {110, 200, 100, 36}, {216, 200, 100, 36}};
+static const Btn HOME_BTNS[2] = {{4, 200, 100, 36}, {110, 200, 100, 36}};
 
 static void drawHome() {
   tft.fillScreen(C_BG);
@@ -3411,36 +3424,355 @@ static void drawHome() {
     tft.setTextColor(C_LABEL, C_BG);
     tft.drawString(String("or http://") + WiFi.localIP().toString(), 8, y, 2);
     y += 24;
+    String tags[8];
+    int nv = histVehicles(tags, 8);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString(String("Saved codes: ") + histCount + (nv ? String(" (") + nv + (nv == 1 ? " vehicle)" : " vehicles)") : String("")), 8, y, 2);
+    y += 20;
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("Web page: history, firmware update,", 8, y, 2);
+    tft.drawString("rollback. Back to the vehicle: tap", 8, y + 18, 2);
+    tft.drawString("VEHICLE, or just power it up.", 8, y + 36, 2);
+  } else if (portalActive) {
+    // The setup page: the phone needs the AP's name and password to join it.
+    tft.setTextColor(C_GOOD, C_BG);
+    tft.drawString("Phone setup page open", 8, y, 2);
+    y += 22;
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString(String("Join WiFi \"") + AP_SSID + "\"", 8, y, 2);
+    tft.drawString(String("password ") + AP_PASS, 8, y + 18, 2);
+    tft.drawString("then open http://192.168.4.1", 8, y + 36, 2);
+    y += 58;
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("The page takes your home WiFi's name", 8, y, 2);
+    tft.drawString("and password. The CYD keeps them.", 8, y + 18, 2);
   } else {
     tft.setTextColor(C_WARN, C_BG);
-    tft.drawString("WiFi: connecting...", 8, y, 2);
-    y += 22;
+    drawFit(String(portalStatus.length() ? portalStatus : "WiFi: connecting..."), 8, y, 2, W - 16);
+    y += 24;
     tft.setTextColor(C_LABEL, C_BG);
-    tft.drawString("Trying the saved networks. The network", 8, y, 2);
-    tft.drawString("picker opens if none is in range.", 8, y + 18, 2);
-    tft.drawString("No WiFi for 3 min: back to vehicle mode.", 8, y + 36, 2);
-    return;  // buttons only once WiFi is up (the picker may take over the screen)
+    tft.drawString("Tap WIFI to try the saved networks", 8, y, 2);
+    tft.drawString("again, or to set WiFi up from a phone.", 8, y + 18, 2);
   }
-  String tags[8];
-  int nv = histVehicles(tags, 8);
-  tft.setTextColor(C_TEXT, C_BG);
-  tft.drawString(String("Saved codes: ") + histCount + (nv ? String(" (") + nv + (nv == 1 ? " vehicle)" : " vehicles)") : String("")), 8, y, 2);
-  y += 20;
-  tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString("Web page: history + firmware update.", 8, y, 2);
-  y += 18;
-  tft.drawString("Back to the vehicle: tap VEHICLE, or", 8, y, 2);
-  tft.drawString("just power it up in the vehicle.", 8, y + 18, 2);
   drawButton(HOME_BTNS[0], "VEHICLE", C_ACCENT);
-  drawButton(HOME_BTNS[1], "WIFI", C_TEXT);
+  drawButton(HOME_BTNS[1], "WIFI", portalActive ? C_LABEL : C_TEXT);  // greyed while the phone is setting up
+}
+
+// ------------------------------------------------------------------ phone WiFi setup (the portal)
+// Saved networks live in the same NVS keys the on-screen picker used ("wifiprov": n,
+// s0..s4, p0..p4; a pre-1.5 board may still have one network under "ssid"/"password"),
+// so a network entered before this release keeps working and a rollback keeps these.
+
+// Load the saved list: strongest-first ordering happens later, at connect time.
+static int portalLoadSaved() {
+  int n = 0;
+  if (prefs.getUChar("n", 0) || prefs.getBytesLength("n")) {
+    // the list layout: count under "n", slots s0..s4/p0..p4 (the picker only ever wrote 5)
+    int stored = prefs.getUChar("n", 0);
+    if (stored > 10) stored = 10;  // a hand-edited count can't overflow the arrays
+    for (int i = 0; i < stored && n < 10; i++) {
+      String s = prefs.getString(("s" + String(i)).c_str(), "");
+      if (!s.length()) continue;  // skip empty slots
+      portalSavedSsid[n] = s;
+      portalSavedPw[n] = prefs.getString(("p" + String(i)).c_str(), "");
+      n++;
+    }
+  } else {
+    // pre-1.5 layout: one network under "ssid"/"password"
+    String s = prefs.getString("ssid", "");
+    if (s.length()) {
+      portalSavedSsid[0] = s;
+      portalSavedPw[0] = prefs.getString("password", "");
+      n = 1;
+    }
+  }
+  portalSavedN = n;
+  return n;
+}
+
+// Moves (or adds) the network to the front of the list, the same way the picker did: a
+// no-op write when it is already first with the same password (the common boot case).
+static void portalRemember(const String &ssid, const String &password) {
+  if (portalSavedN && portalSavedSsid[0] == ssid && portalSavedPw[0] == password) return;
+  String slist[10], plist[10];
+  int n = 0;
+  for (int i = 0; i < portalSavedN && n < 9; i++)
+    if (portalSavedSsid[i] != ssid) {
+      slist[n] = portalSavedSsid[i];
+      plist[n] = portalSavedPw[i];
+      n++;
+    }
+  for (int i = 0; i < n; i++) {
+    portalSavedSsid[i + 1] = slist[i];
+    portalSavedPw[i + 1] = plist[i];
+  }
+  portalSavedSsid[0] = ssid;
+  portalSavedPw[0] = password;
+  portalSavedN = n + 1;
+  prefs.putUChar("n", (uint8_t)(portalSavedN > PORTAL_MAX_SAVED ? PORTAL_MAX_SAVED : portalSavedN));
+  for (int i = 0; i < portalSavedN && i < PORTAL_MAX_SAVED; i++) {
+    prefs.putString(("s" + String(i)).c_str(), portalSavedSsid[i]);
+    prefs.putString(("p" + String(i)).c_str(), portalSavedPw[i]);
+  }
+  for (int i = portalSavedN; i < 10; i++) {
+    prefs.remove(("s" + String(i)).c_str());
+    prefs.remove(("p" + String(i)).c_str());
+  }
+  Serial.printf("Saved \"%s\" (%d networks)\n", ssid.c_str(), portalSavedN);
+}
+
+// A full stop/restart of the radio. A plain WiFi.disconnect() is not enough after a
+// failed begin() (wrong password especially): the driver can be left in a state where
+// scans "succeed" with zero results instead of failing, so the retry logic never kicks in.
+static void portalResetRadio() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+}
+
+// Order the saved list by the scan: networks seen, strongest first, then the unseen
+// (possibly hidden) ones in most-recently-used order. The same ordering the picker used.
+static void portalOrderSaved() {
+  if (!portalSavedN) return;
+  String ssid[10], spw[10];
+  int rssi[10], seen[10];
+  for (int i = 0; i < portalSavedN; i++) {
+    ssid[i] = portalSavedSsid[i];
+    spw[i] = portalSavedPw[i];
+    seen[i] = 0;
+    rssi[i] = -1000;
+    for (int k = 0; k < portalScanN; k++)
+      if (portalScanSsid[k] == ssid[i]) {
+        seen[i] = 1;
+        if (portalScanRssi[k] > rssi[i]) rssi[i] = portalScanRssi[k];
+      }
+  }
+  // stable selection sort: seen first (strongest first), then unseen in saved order
+  int out[10], n = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    while (n < portalSavedN) {
+      int bi = -1;
+      for (int i = 0; i < portalSavedN; i++) {
+        bool taken = false;
+        for (int j = 0; j < n; j++) taken |= out[j] == i;
+        if (taken || seen[i] != (pass == 0 ? 1 : 0)) continue;
+        if (bi < 0 || rssi[i] > rssi[bi]) bi = i;
+      }
+      if (bi < 0) break;
+      out[n] = bi;
+      n++;
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    portalSavedSsid[i] = ssid[out[i]];
+    portalSavedPw[i] = spw[out[i]];
+  }
+  portalSavedN = n;
+}
+
+// Start the scan that orders the saved list (called with the radio in STA mode).
+static void portalStartSavedScan() {
+  portalRounds = true;
+  portalScanLeft = PORTAL_MAX_EMPTY_SCANS;
+  portalScanN = 0;
+  WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
+  portalStatus = "Scanning for saved networks...";
+  drawHome();
+}
+
+// Try one saved network: the front of the list. portalRoundN says how many turns are
+// left in this round; portalCand 0 means "nothing in flight".
+static void portalTryNextSaved() {
+  portalCand = 0;
+  portalTryAt = millis();
+  if (!portalSavedN || !portalRoundN) {
+    portalRounds = false;
+    return;
+  }
+  portalCand = 1;  // 1-based: 0 means "nothing in flight"
+  String ssid = portalSavedSsid[0], pw = portalSavedPw[0];
+  portalStatus = "Trying " + ssid + "...";
+  drawHome();
+  WiFi.begin(ssid.c_str(), pw.c_str());
+  Serial.printf("Trying saved network \"%s\"\n", ssid.c_str());
+}
+
+// Start a round: every saved network gets exactly one turn.
+static void portalBeginRound() {
+  portalRounds = true;
+  portalRoundN = (uint8_t)portalSavedN;
+  portalTryNextSaved();
+}
+
+// Roll the list: the tried network goes to the back, the next one is tried. When the
+// round is over the screen says so and waits - the AP only opens on a WIFI tap (or when
+// nothing is saved at all), never by itself.
+static void portalNextSaved() {
+  if (--portalRoundN == 0) {
+    portalRounds = false;
+    portalCand = 0;
+    portalStatus = "No saved network joined.";
+    drawHome();
+    Serial.println("Saved-network round over: waiting for a tap");
+    return;
+  }
+  if (portalSavedN > 1) {
+    String s = portalSavedSsid[0], p = portalSavedPw[0];
+    for (int i = 0; i < portalSavedN - 1; i++) {
+      portalSavedSsid[i] = portalSavedSsid[i + 1];
+      portalSavedPw[i] = portalSavedPw[i + 1];
+    }
+    portalSavedSsid[portalSavedN - 1] = s;
+    portalSavedPw[portalSavedN - 1] = p;
+  }
+  portalTryNextSaved();
+}
+
+// ---- the setup AP and its form. WPA2, not open: the form carries the home WiFi's
+// password, so an open AP would expose it to anyone in range.
+static String portalPage(const String &msg) {
+  return String("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Honda OBD</title></head><body style='margin:0;background:#11151c;color:#e6e9ef;font:15px/1.5 system-ui,sans-serif'>"
+                "<main style='max-width:420px;margin:0 auto;padding:24px 16px'>" + msg + "</main></body></html>");
+}
+
+static void portalStartAp() {
+  portalActive = true;
+  portalRounds = false;
+  portalCand = 0;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
+  dns.start(53, "*", WiFi.softAPIP());
+  web.stop();        // the dashboard must not answer while the AP is up
+  portalWeb.begin(); // only the form listens: /update and /ota are not even registered here
+  portalStatus = "Phone setup page open";
+  drawHome();
+  Serial.printf("Setup AP \"%s\" up, form at http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+// Leave the AP and try the saved list again (after a form submit, or WIFI tapped).
+static void portalCloseAp() {
+  if (!portalActive) return;
+  portalActive = false;
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  portalWeb.stop();
+  portalResetRadio();
+  web.begin();  // the dashboard is back once the AP is down (its handlers persist)
+  portalLoadSaved();
+  if (portalSavedN > 1) portalStartSavedScan();
+  else if (portalSavedN) portalBeginRound();
+}
+
+// The scan results, as JSON rows for the form's <select> (the page polls /wifi/scan).
+static void handlePortalScan() {
+  String j = "{\"scanning\":";
+  j += WiFi.scanComplete() == WIFI_SCAN_RUNNING ? "true" : "false";
+  j += ",\"networks\":[";
+  for (int i = 0; i < portalScanN; i++) {
+    if (i) j += ",";
+    j += "\"" + htmlEscape(portalScanSsid[i]) + "\"";
+  }
+  j += "]}";
+  portalWeb.send(200, "application/json", j);
+}
+
+static void handlePortalConnect() {
+  String ssid = portalWeb.arg("ssid");
+  String pw = portalWeb.arg("pass");
+  ssid.trim();
+  if (!ssid.length()) {
+    portalWeb.send(200, "text/html", portalPage("Type a network name."));
+    return;
+  }
+  portalRemember(ssid, pw);
+  portalWeb.send(200, "text/html", portalPage("Trying " + htmlEscape(ssid) +
+                                              "...<br>If it doesn't work, join Honda-OBD-Setup again and try another network."));
+  Serial.printf("Portal: joining \"%s\"\n", ssid.c_str());
+  delay(300);  // let the phone see the reply before the AP goes down
+  portalCloseAp();
+}
+
+// The setup page itself. It is the only page the setup AP serves: /update, /ota and
+// /rollback live on `web`, which is not listening while the AP is up.
+static const char *PORTAL_HTML =
+    "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>Honda OBD WiFi setup</title><style>"
+    "body{margin:0;background:#11151c;color:#e6e9ef;font:15px/1.5 system-ui,sans-serif}"
+    "main{max-width:420px;margin:0 auto;padding:24px 16px 40px}h1{margin:0 0 4px;font-size:1.3rem}"
+    ".mu{color:#9aa3b2;margin:0 0 16px}select,input{width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;"
+    "border:1px solid #2c3440;border-radius:8px;background:#1a2029;color:#e6e9ef;font:inherit}"
+    "button{width:100%;padding:12px;border:0;border-radius:8px;background:#2aa8ec;color:#06131c;font:inherit;font-weight:700;cursor:pointer}"
+    "</style></head><body><main>"
+    "<h1>Honda OBD WiFi setup</h1><p class='mu'>Pick the home WiFi and type its password. "
+    "The CYD keeps it and tries to join right away.</p>"
+    "<form method='post' action='/wifi/connect'>"
+    "<select name='ssid' id='s'><option value=''>scanning...</option></select>"
+    "<input name='pass' type='password' placeholder='Password (leave empty for an open network)' autocomplete='off'>"
+    "<button type='submit'>Connect</button></form>"
+    "<script>"
+    "function poll(){fetch('/wifi/scan').then(r=>r.json()).then(d=>{"
+    "if(d.scanning){setTimeout(poll,600);return;}"
+    "var s=document.getElementById('s');s.innerHTML='';"
+    "d.networks.forEach(n=>{var o=document.createElement('option');o.value=o.textContent=n;s.appendChild(o);});"
+    "});}"
+    "poll();"
+    "</script></main></body></html>";
+
+static void handlePortalRoot() {
+  portalWeb.send(200, "text/html", PORTAL_HTML);
+}
+
+// ---- firmware rollback. /update and /ota live on `web` alone, which is not listening
+// while the setup AP is up, so a bad update can be undone from a phone on the home
+// network (/rollback) without USB - but nobody who joined the AP is offered any of it.
+// The choice goes through the same OTA data partition the updater uses: boot the other
+// slot and restart.
+static const esp_partition_t *portalOtherSlot() {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  if (!run) return nullptr;
+  return esp_ota_get_next_update_partition(run);
+}
+
+// GET /rollback: a confirmation page, so a stray tap on the history can't reboot the CYD.
+static void handleRollbackPage() {
+  web.send(200, "text/html", portalPage(
+      "Boot the previous firmware slot?<br><br>"
+      "<form method='post' action='/rollback'><button style='width:100%;padding:12px;border:0;border-radius:8px;"
+      "background:#c62828;color:#fff;font:inherit;font-weight:700;cursor:pointer'>Yes, boot the previous firmware</button></form>"));
+}
+
+// POST /rollback: the act itself.
+static void handleRollback() {
+  const esp_partition_t *other = portalOtherSlot();
+  if (!other) {
+    web.send(200, "text/html", portalPage("No other firmware slot found."));
+    return;
+  }
+  esp_err_t err = esp_ota_set_boot_partition(other);
+  if (err != ESP_OK) {
+    web.send(200, "text/html", portalPage("Could not switch slot: " + String((int)err)));
+    return;
+  }
+  web.send(200, "text/html", portalPage("Booting the previous firmware..."));
+  Serial.println("Rollback: booting the other slot");
+  delay(500);
+  ESP.restart();
 }
 
 static void homeStartServices() {
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
+  // Two servers, one port, one listener at a time. `web` carries the dashboard, the
+  // rollback page and ElegantOTA's /update; `portalWeb` carries the setup form alone
+  // and is the only listener while the AP is up - so /update and /ota are not refused
+  // by a gate that could be bypassed, they are simply not there for the phone.
   web.on("/", handleRoot);
   web.on("/api/history", handleJson);
   web.on("/settings", HTTP_POST, handleSettings);
   web.on("/drivedate", HTTP_POST, handleDriveDate);
+  web.on("/rollback", HTTP_GET, handleRollbackPage);
+  web.on("/rollback", HTTP_POST, handleRollback);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() {
     homeOtaRunning = true;
@@ -3456,7 +3788,9 @@ static void homeStartServices() {
     }
   });
   web.begin();
-  homeServicesUp = true;
+  portalWeb.on("/", handlePortalRoot);
+  portalWeb.on("/wifi/scan", handlePortalScan);
+  portalWeb.on("/wifi/connect", HTTP_POST, handlePortalConnect);
   Serial.println("Home mode: web page at http://" HOSTNAME ".local");
 }
 
@@ -3468,82 +3802,111 @@ static void enterHome() {
   SerialBT.end();
   if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
 
-  if (!homeLvReady) {
-    lv_init();
-    lv_disp_draw_buf_init(&lvDrawBuf, lvPixels, nullptr, sizeof(lvPixels) / sizeof(lvPixels[0]));
-    static lv_disp_drv_t dispDrv;
-    lv_disp_drv_init(&dispDrv);
-    dispDrv.hor_res = W;
-    dispDrv.ver_res = H;
-    dispDrv.flush_cb = lvFlush;
-    dispDrv.draw_buf = &lvDrawBuf;
-    lv_disp_drv_register(&dispDrv);
-    static lv_indev_drv_t indevDrv;
-    lv_indev_drv_init(&indevDrv);
-    indevDrv.type = LV_INDEV_TYPE_POINTER;
-    indevDrv.read_cb = lvTouch;
-    lv_indev_drv_register(&indevDrv);
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
-    homeLvReady = true;
-  }
-  // Nothing saved: begin() shows its own screens (language, picker) at once, so ours must not go on top.
-  bool haveSaved = !TouchWifiProvisioner::savedNetworks().empty();
-  TouchWifiProvisioner::setOnDisconnected([]() {
-    homeWifiUp = false;
-    if (!homePickerOpen && !homeOtaRunning) drawHome();
-  });
-  TouchWifiProvisioner::begin(lv_scr_act(), HOSTNAME, [](const String &ip) {
-    homeWifiUp = true;
-    homePickerOpen = false;
-    Serial.println("Home mode: WiFi up, " + ip);
-    if (!homeServicesUp) homeStartServices();
-    drawHome();
-  });
-  lv_obj_invalidate(lv_scr_act());
-  lv_timer_handler();  // LVGL's first full-screen paint
-  homeSince = millis();
-  homeLastTouch = millis();
-  if (!homeWifiUp && haveSaved) drawHome();  // "trying saved networks" until it connects or the picker opens
+  // A bare WIFI_STA at boot can leave the radio in a state where the first scan finds
+  // nothing: the same full stop/restart the picker used.
+  portalResetRadio();
+  WiFi.setHostname(HOSTNAME);
+  homeWifiUp = false;
+  homeStartServices();
+  portalStatus = "Connecting...";
+  portalLoadSaved();
+  if (portalSavedN > 1) portalStartSavedScan();
+  else if (portalSavedN) portalBeginRound();
+  else portalStartAp();  // nothing saved: the phone setup page is the only way in
 }
 
 static void homeLoop() {
-  TouchWifiProvisioner::loop();
-  // The library builds its screens later too (saved networks out of range): when its widgets
-  // change, repaint the whole LVGL screen so none of our own drawing is left underneath.
-  static uint32_t lvKids = 0;
-  if (!homeWifiUp) {
-    uint32_t k = lv_obj_get_child_cnt(lv_scr_act());
-    if (k != lvKids) {
-      lvKids = k;
-      if (k) lv_obj_invalidate(lv_scr_act());
+  // A firmware upload is in flight: ElegantOTA owns the loop, nothing else may run.
+  if (homeOtaRunning) {
+    ElegantOTA.loop();
+    return;
+  }
+  wl_status_t st = WiFi.status();
+  if (portalActive) {
+    dns.processNextRequest();
+    portalWeb.handleClient();
+    return;  // the phone is setting up: nothing else runs
+  }
+  // ---- joined? (the edge that ends a saved-network round)
+  if (st != portalLastStatus) {
+    portalLastStatus = st;
+    if (st == WL_CONNECTED) {
+      // The round is over: remember what worked and draw home.
+      portalRemember(portalSavedSsid[0], portalSavedPw[0]);
+      portalRounds = false;
+      homeWifiUp = true;
+      portalStatus = "";
+      Serial.println("Home mode: WiFi up, " + WiFi.localIP().toString());
+      drawHome();
+      return;
     }
   }
-  // LVGL only runs while the library's own screens (language, picker, keyboard) may be up.
-  if (!homeWifiUp || homePickerOpen) lv_timer_handler();
-  if (homeServicesUp) {
+  // ---- a saved-network round: one turn per network, then it stops and waits for a tap
+  if (portalRounds) {
+    if (portalCand) {
+      unsigned long elapsed = millis() - portalTryAt;
+      bool definite = elapsed > PORTAL_FAIL_FAST_MS && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
+      if (definite || elapsed > PORTAL_CONNECT_TIMEOUT_MS) {
+        Serial.printf("\"%s\" failed, next saved network\n", portalSavedSsid[0].c_str());
+        portalResetRadio();
+        portalNextSaved();
+      }
+    } else {
+      // waiting for the ordering scan
+      int found = WiFi.scanComplete();
+      if (found >= 0) {
+        portalScanN = found;
+        for (int i = 0; i < found && i < 16; i++) {
+          portalScanSsid[i] = WiFi.SSID(i);
+          portalScanRssi[i] = WiFi.RSSI(i);
+        }
+        WiFi.scanDelete();
+        portalOrderSaved();
+        portalBeginRound();
+      } else if (found == WIFI_SCAN_FAILED) {
+        // A scan can "succeed" with zero results before the radio has settled; retry a few
+        // times before trusting "no networks here".
+        if (portalScanLeft-- > 0) {
+          WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
+        } else {
+          portalOrderSaved();  // can't scan: probe the saved list in order
+          portalBeginRound();
+        }
+      }
+    }
+    return;
+  }
+  // ---- connected: serve the page, and notice when the link drops
+  if (homeWifiUp) {
     web.handleClient();
     ElegantOTA.loop();
+    if (st != WL_CONNECTED) {
+      // The router rebooted or the CYD moved: say so and wait. A tap on WIFI retries.
+      homeWifiUp = false;
+      portalStatus = "WiFi lost.";
+      drawHome();
+    }
   }
-  // Not at home after all (no WiFi for 3 minutes, nobody touching): try the truck again.
-  if (!homeWifiUp && !homePickerOpen && millis() - homeSince > 180000 && millis() - homeLastTouch > 180000) {
-    showMessage("No WiFi here", "Trying the vehicle again...", "", C_WARN);
-    delay(1500);
-    ESP.restart();
-  }
+  // No WiFi and no round: sit tight. VEHICLE goes back to the truck, WIFI retries.
 }
 
 static void homeTap(int x, int y) {
-  homeLastTouch = millis();
   if (hit(HOME_BTNS[0], x, y)) {
     showMessage("Vehicle mode", "Restarting...");
     delay(500);
     ESP.restart();
-  } else if (hit(HOME_BTNS[1], x, y)) {
-    homePickerOpen = true;
-    TouchWifiProvisioner::openPicker([]() {
-      homePickerOpen = false;
-      drawHome();
-    });
+  } else if (hit(HOME_BTNS[1], x, y) && !portalActive) {
+    // WIFI tapped: tear the connection down and try the saved list again, or open the
+    // setup page straight away when nothing is saved.
+    homeWifiUp = false;
+    portalRounds = false;
+    portalCand = 0;
+    WiFi.disconnect(true);
+    portalResetRadio();
+    portalLoadSaved();
+    if (portalSavedN > 1) portalStartSavedScan();
+    else if (portalSavedN) portalBeginRound();
+    else portalStartAp();
   }
 }
 
@@ -3710,9 +4073,9 @@ void setup() {
 void loop() {
   int x, y;
   if (state == ST_HOME) {
-    // Until WiFi is up the library's screens may be showing and LVGL reads the touch
-    // panel itself; the home screen's buttons only work once WiFi is connected.
-    if (homeWifiUp && !homePickerOpen && getTap(x, y)) handleTap(x, y);
+    // VEHICLE and WIFI answer at any time; while the setup AP is serving the form the
+    // screen only shows status, and taps are the phone's job.
+    if (!portalActive && getTap(x, y)) handleTap(x, y);
     homeLoop();
     delay(1);
     return;

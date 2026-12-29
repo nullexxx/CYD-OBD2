@@ -61,6 +61,8 @@ int TFT_eSPI::drawString(const String &s, int x, int y, int f) {
 WiFiClass WiFi;
 MDNSClass MDNS;
 ElegantOTAClass ElegantOTA;
+SimWifi simWifi;
+SimOta simOta;
 
 // ESP.restart(): record it and reset the BT stub, like a fresh Bluetooth stack on hardware.
 static bool simRestarted = false;
@@ -85,6 +87,7 @@ struct Car {
   bool hdrPadded = false;       // headers-on replies print the raw frame (DLC, ISO-TP byte, padding)
   bool ignoreAth1 = false;      // a clone that accepts ATH1 but never shows headers
   bool bcastNoVin = false;      // the car does not answer 0902 on the broadcast address
+  bool respPending = false;     // 03/07 answered with 7F0778 (response pending) instead of data
   int wrongDpn = 0;
   bool whole = false;           // internal: hand back the reply unsplit
   bool hideV = false;           // answers PID 42 but does not list it
@@ -242,6 +245,7 @@ static std::string elm327(std::string c) {
     std::string d = p == 2 ? hex({car.ff >> 8, car.ff}) : pid(p);
     return d.empty() ? "NO DATA\r" : isoTp(hex({0x42, p, 0}) + d);
   }
+  if (car.respPending && (svc == 0x03 || svc == 0x07)) return "7F0778\r";  // response pending: no data yet
   if (svc == 0x03) return isoTp(codes(0x43, car.stored));
   if (svc == 0x07) return isoTp(codes(0x47, car.pending));
   if (svc == 0x04) {
@@ -537,7 +541,8 @@ int main() {
   tap(160, ROW_BATTERY.y + 10); run(4000); shot("link-volts-fixed");
   check(fabsf(pids[P_VOLT].value - 14.0f) < 0.1f, "corrected to 14.0 V (" + std::to_string(pids[P_VOLT].value) + ")");
   car.stored = {0x0301, 0x0302, 0x0303, 0x0420, 0x0455}; tab(PG_CODES); tap(B3[0].x + 50, 218); run(3000); shot("codes-short");
-  check(codesShort && dtcCount == 2 && sees("Car has 5 codes"), "5 codes, clone passes on 2: says so");
+  // the full note must be drawn, not truncated to "..": the advice at the end is the point
+  check(codesShort && dtcCount == 2 && sees("Got 2 of 5 codes. Try engine running."), "5 codes, clone passes on 2: says so, and it fits");
   car.stored.clear();
   car.ecuV = 14.3f; car.vin = "1HGCP26309A000000"; car.spec = &SPEC_ACCORD_LX;
   tapWhen = "Another vehicle"; tapX = 100; tapY = CHOICE_BTN[1].y + 10; boot(); run(3000);
@@ -818,11 +823,25 @@ int main() {
   check(histCount == 4, "4 pending codes recorded in the history");
   car.longReplies = false; car.byHand = 0;  // the adapter drops everything past the first frame
   boot();
+  tab(PG_CODES);  // draw the page: the note must fit on screen, not be cut to ".."
   bool anyGone = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) anyGone = true;
-  check(!anyGone && codesNote.indexOf("cut short") >= 0,
-        "a cut-short pending list marks nothing gone, and says so");
+  check(!anyGone && sees("Pending list cut short. Try engine running."),
+        "a cut-short pending list marks nothing gone, and says so (and it fits)");
   car.longReplies = true; car.byHand = 2; car.pending.clear(); prefs.remove("hist");
+
+  // a 7F0778 "response pending" reply is not a complete list either: it must not count as
+  // an empty pending list that marks the saved codes gone (the first-reply check)
+  check(!parseDtcReply("7F0778", 0x47, true) && !parseDtcReply("7F0778", 0x43, false),
+        "a 7F0778 response-pending reply is refused as a code list");
+  car.stored = {0x0420}; car.respPending = false; prefs.remove("hist"); boot();
+  check(histCount == 1, "P0420 recorded before the pending test");
+  car.respPending = true; car.stored.clear(); boot(); tab(PG_CODES);  // stored empty: the MIL count stays 0
+  bool gone78 = false;
+  for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) gone78 = true;
+  check(!gone78 && sees("Pending list cut short. Try engine running."),
+        "a 7F0778 reply marks nothing gone, and the cut-short note says so");
+  car.respPending = false; prefs.remove("hist");
 
   // the alert strip must not clip the buttons when there is no alert
   car.coolC = 88; car.ecuV = 0; tab(PG_LINK); run(3000);
@@ -853,6 +872,104 @@ int main() {
   check(connTrace[0].indexOf("no ELM answer") >= 0 && connStep >= 1,
         "a silent adapter: the step is abandoned after 3 tries and the ladder climbs");
   car.silent = false;
+
+  // ---- home mode: the phone setup portal (honda.15). enterHome() from the connect
+  // state; the saved-network and WiFi state are reset to a fresh boot.
+  SerialBT.reachable = -1;
+  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
+  prefs.remove("ssid"); prefs.remove("password");
+  simWifi.status = WL_DISCONNECTED; simWifi.apUp = false; simWifi.connects.clear(); simWifi.scanNets.clear();
+  simWifi.scanResult = 0;
+  portalActive = false; portalRounds = false; portalCand = 0; homeWifiUp = false;
+  portalLastStatus = (wl_status_t)255; dns.stop();
+  state = ST_CONNECT;
+  enterHome();
+  check(state == ST_HOME && portalActive && simWifi.apUp && simWifi.apSsid == "Honda-OBD-Setup" && simWifi.apPass == "hondaobd",
+        "nothing saved: the setup AP comes up (WPA2, not open)");
+  check(dns.started, "the DNS server answers every name, so the phone's captive portal opens");
+  check(web.stops >= 1 && portalWeb.begins >= 1, "only the form server listens while the AP is up (no /update)");
+  check(sees("hondaobd") && sees("192.168.4.1"), "the screen shows the AP's name, password and address");
+  // the form page is served on the portal server
+  handlePortalRoot();
+  check(portalWeb.body.indexOf("Honda OBD WiFi setup") >= 0 && portalWeb.body.indexOf("/wifi/connect") >= 0,
+        "the setup form is served on the AP");
+  // the scan endpoint answers with the networks found (the firmware's scan state)
+  portalScanN = 2;
+  portalScanSsid[0] = "HomeWiFi"; portalScanRssi[0] = -40;
+  portalScanSsid[1] = "Neighbour"; portalScanRssi[1] = -70;
+  simWifi.scanResult = 2;
+  handlePortalScan();
+  check(portalWeb.body.indexOf("\"HomeWiFi\"") >= 0 && portalWeb.body.indexOf("Neighbour") >= 0 &&
+        portalWeb.body.indexOf("\"scanning\":false") >= 0,
+        "the scan endpoint lists the networks found");
+  // a form submit saves the network (same NVS keys as the picker) and joins it
+  portalWeb.args["ssid"] = "HomeWiFi";
+  portalWeb.args["pass"] = "secret123";
+  handlePortalConnect();
+  check(prefs.getUChar("n", 0) == 1 && prefs.getString("s0", "") == "HomeWiFi" && prefs.getString("p0", "") == "secret123",
+        "a submitted network is saved in the picker's NVS layout");
+  check(!portalActive && !simWifi.apUp, "the AP goes down after a submit");
+  check(portalWeb.stops >= 1 && web.begins >= 2, "the dashboard server is back once the AP is down");
+  check(simWifi.connects.size() == 1 && simWifi.connects[0] == "HomeWiFi", "and the CYD joins the submitted network");
+
+  // ---- saved networks: strongest first, unseen last, fallthrough, fast-fail, and the
+  // round ends on the screen - the AP does not open by itself, a WIFI tap is what opens it.
+  prefs.putUChar("n", 3);
+  prefs.putString("s0", "WeakNet"); prefs.putString("p0", "pw0");
+  prefs.putString("s1", "StrongNet"); prefs.putString("p1", "pw1");
+  prefs.putString("s2", "HiddenNet"); prefs.putString("p2", "pw2");  // the scan never sees it
+  simWifi.scanNets = {{"WeakNet", -80}, {"StrongNet", -30}};
+  simWifi.scanResult = 2;
+  simWifi.connects.clear();
+  tap(160, 218);  // WIFI: try the saved list again
+  check(simWifi.connects.size() == 1 && simWifi.connects[0] == "StrongNet",
+        "three saved networks: the strongest seen one is tried first (" + (simWifi.connects.size() ? simWifi.connects[0] : "none") + ")");
+  simWifi.status = WL_CONNECT_FAILED;
+  run(2000);
+  check(simWifi.connects.size() == 2 && simWifi.connects[1] == "WeakNet",
+        "the first fails: the next saved network is tried (" + std::to_string(simWifi.connects.size()) + " tries)");
+  simWifi.status = WL_NO_SSID_AVAIL;
+  run(2000);
+  check(simWifi.connects.size() == 3 && simWifi.connects[2] == "HiddenNet",
+        "the unseen one goes last, not first");
+  simWifi.status = WL_CONNECT_FAILED;
+  run(2000);
+  check(!portalActive && !simWifi.apUp && sees("No saved network joined."),
+        "every saved network failed: the screen says so and waits (the AP stays down)");
+
+  // ---- the pre-1.5 single-network layout still loads
+  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
+  prefs.putString("ssid", "OldLayout"); prefs.putString("password", "oldpw");
+  portalLoadSaved();
+  check(portalSavedN == 1 && portalSavedSsid[0] == "OldLayout" && portalSavedPw[0] == "oldpw",
+        "the pre-1.5 ssid/password layout still loads");
+  portalRemember("OldLayout", "newpw");
+  check(prefs.getUChar("n", 0) == 1 && prefs.getString("s0", "") == "OldLayout" && prefs.getString("p0", "") == "newpw",
+        "a new password moves the network to the front in the new layout");
+  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
+  prefs.remove("ssid"); prefs.remove("password");
+
+  // ---- WiFi drops while connected: the screen says so and waits for a tap
+  prefs.putUChar("n", 1); prefs.putString("s0", "HomeWiFi"); prefs.putString("p0", "pw");
+  portalLoadSaved();
+  simWifi.status = WL_CONNECTED; simWifi.connects.clear();
+  run(100);
+  check(homeWifiUp && sees("http://honda-obd.local"), "connected: the home screen draws");
+  simWifi.status = WL_CONNECTION_LOST;
+  run(100);
+  check(!homeWifiUp && sees("WiFi lost."), "WiFi lost: the screen says so and waits (no auto-retry)");
+  tap(160, 218);  // WIFI: retry
+  check(simWifi.connects.size() >= 1 && simWifi.connects[0] == "HomeWiFi", "WIFI tap retries the saved network");
+
+  // ---- the rollback page: a confirmation first, then the other slot and a restart
+  handleRollbackPage();
+  check(web.body.indexOf("Boot the previous firmware") >= 0, "rollback asks for confirmation first");
+  simOta.runningSlot = 0; simOta.bootSlot = -1; simRestarted = false;
+  handleRollback();
+  check(simOta.bootSlot == 1 && simRestarted, "rollback boots the other slot and restarts");
+  simOta.runningSlot = 1; simOta.bootSlot = -1; simRestarted = false;
+  handleRollback();
+  check(simOta.bootSlot == 0 && simRestarted, "rollback from slot 1 boots slot 0");
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));
   ::printf("\n%d passed, %d failed\n", passed, failed);
