@@ -528,8 +528,21 @@ int main() {
   SerialBT.reachable = 3; SerialBT.tries = ""; boot(); run(20000);
   check(state == ST_RUN && adapterMac[5] == 3, "only the other car's adapter in range: found by itself (" + SerialBT.tries + ")");
   SerialBT.reachable = 77; SerialBT.tries = ""; SerialBT.up = false; run(40000);
-  check(state == ST_HOME && SerialBT.tries == "3/1234 9/1234 3/0000 9/0000 ", "neither in range: both tried with both PINs, then home mode");
+  check(state == ST_HOME &&
+        SerialBT.tries == "3/1234/0 3/1234/0 3/1234/6 3/1234/6 9/1234/0 9/1234/0 9/1234/6 9/1234/6 "
+                          "3/0000/0 3/0000/0 3/0000/6 3/0000/6 9/0000/0 9/0000/0 9/0000/6 9/0000/6 ",
+        "neither in range: both tried with both PINs and all four link modes, then home mode");
   SerialBT.reachable = -1;
+  // ---- an adapter that refuses a secured link, or demands one (a 2013 BAFX refused the
+  // library's forced encryption+authentication): the connect ladder has to find the way in
+  SerialBT.reachable = 3; SerialBT.secMode = 1; SerialBT.tries = ""; boot(); run(20000);
+  int spaces = 0;
+  for (char c : SerialBT.tries) spaces += c == ' ';
+  check(state == ST_RUN && spaces == 1, "an adapter that refuses encryption connects open, first mode tried");
+  SerialBT.secMode = 2; SerialBT.tries = ""; boot(); run(20000);
+  check(state == ST_RUN && SerialBT.tries.size() > 3 && SerialBT.tries.compare(SerialBT.tries.size() - 3, 3, "/6 ") == 0,
+        "an adapter that needs pairing connects on the locked mode");
+  SerialBT.secMode = 0; SerialBT.reachable = -1;
   // ---- another make
   car.atfC = 0; car.vin = "1GCRCSE0XBZ000000"; car.proto = '6'; car.log.clear(); boot(); tab(PG_MORE); run(6000);
   check(profile == &PROF_SILVERADO && asked("221940"), "a Silverado is still recognised as one");

@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.6"
+#define FW_VERSION "0.5.8-honda.7"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -2566,15 +2566,55 @@ static void enterInit() {
   nextAttempt = 0;
 }
 
+// Ways to open the RFCOMM link. The library's default connect() forces encryption and
+// authentication, and the PIN it answers pairing with is fixed at 1234 inside its own
+// callback - older adapters (a 2013 BAFX, for one) can refuse a forced-secure link or
+// refuse security altogether, so plain ways go first and the one that answers is
+// remembered per adapter (NVS "cm<mac>"). Channel 1 skips the SDP lookup, for adapters
+// whose service record the ESP32 cannot read.
+static const int CONN_MODES = 4;
+static const int connChan[CONN_MODES] = {0, 1, 0, 1};
+static const esp_spp_sec_t connSec[CONN_MODES] = {ESP_SPP_SEC_NONE, ESP_SPP_SEC_NONE,
+                                                  ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE,
+                                                  ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE};
+static const char *const connLabel[CONN_MODES] = {"open", "open ch1", "locked", "locked ch1"};
+
+static String adapterModeKey() {
+  char b[13];
+  snprintf(b, sizeof(b), "%02X%02X%02X%02X%02X%02X", adapterMac[0], adapterMac[1], adapterMac[2],
+           adapterMac[3], adapterMac[4], adapterMac[5]);
+  return String("cm") + b;
+}
+
 static void tryConnect() {
-  showMessage("Connecting", adapterName.length() ? adapterName : macToString(adapterMac), "Bluetooth...");
   // Most ELM327 clones use PIN 1234, a few 0000: alternate between them.
   // (with two adapters taking turns, each gets both PINs)
   SerialBT.setPin((connectTries / (haveAdapter2 ? 2 : 1)) % 2 ? "0000" : "1234");
   connectTries++;
-  bool ok = SerialBT.connect(adapterMac);
+  String name = adapterName.length() ? adapterName : macToString(adapterMac);
+  String key = adapterModeKey();
+  int saved = prefs.getUChar(key.c_str(), 255);
+  int order[CONN_MODES];
+  int n = 0;
+  if (saved >= 0 && saved < CONN_MODES) order[n++] = saved;  // the mode this adapter answered on last time goes first
+  for (int i = 0; i < CONN_MODES; i++)
+    if (i != saved) order[n++] = i;
+  bool ok = false;
+  int used = 0;
+  String tried;
+  for (int i = 0; i < CONN_MODES; i++) {
+    int m = order[i];
+    showMessage("Connecting", name, String("Bluetooth... (") + connLabel[m] + ")");
+    ok = SerialBT.connect(adapterMac, connChan[m], connSec[m]);
+    tried += String(connLabel[m]) + " ";
+    if (ok) {
+      used = m;
+      break;
+    }
+  }
   if (ok) {
     Serial.println("Bluetooth connected");
+    prefs.putUChar(key.c_str(), used);
     connectTries = 0;
     connectFails = 0;
     if (haveAdapter2) saveAdapters();  // the one that answered goes first next time
@@ -2589,6 +2629,9 @@ static void tryConnect() {
     }
     showConnectProblem("Can't reach adapter", "Key ON, phone Bluetooth off? Retrying.",
                        String("WiFi home mode after ") + (maxFails - connectFails) + (maxFails - connectFails == 1 ? " more try." : " more tries."));
+    tft.setTextDatum(MC_DATUM);  // which ways were tried, so a photo of the screen diagnoses
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("tried: " + tried, W / 2, 160, 1);
     nextAttempt = millis() + (haveAdapter2 ? 1500 : 6000);
   }
 }
