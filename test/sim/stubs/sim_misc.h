@@ -33,6 +33,8 @@ struct SimWifi {
   int reconnects = 0;
   int radioResets = 0;          // mode OFF -> STA cycles
   bool softAPCalled = false;
+  int apClients = 0;            // phones joined to the setup AP
+  int scans = 0;                // scanNetworks() calls
   std::string apSsid, apPass;
   // Scan gating: results exist only after scanNetworks() was called and the scan ran.
   // A scan in flight reports WIFI_SCAN_RUNNING; the test lets it finish with run() or by
@@ -56,6 +58,7 @@ struct WiFiClass {
     simWifi.apUp = true;
     return true;
   }
+  uint8_t softAPgetStationNum() { return simWifi.apClients; }
   bool softAPdisconnect(bool) { simWifi.apUp = false; return true; }
   bool mode(int m) { if (m == WIFI_MODE_NULL) simWifi.radioResets++; return true; }
   bool disconnect(bool = false) { return true; }
@@ -63,6 +66,7 @@ struct WiFiClass {
   void setHostname(const char *) {}
   int16_t scanNetworks(bool = false, bool = false, bool = false, uint32_t = 300) {
     simWifi.scanning = true;
+    simWifi.scans++;
     simWifi.scanEndAt = millis() + 150;  // the sim's scans are quick; the logic is what matters
     return 0;
   }
@@ -121,7 +125,7 @@ struct DNSServer {
   void processNextRequest() {}
 };
 
-struct MDNSClass { bool begin(const char *) { return true; } void addService(const char *, const char *, int) {} };
+struct MDNSClass { int begins = 0; bool begin(const char *) { begins++; return simWifi.status == WL_CONNECTED; } void addService(const char *, const char *, int) {} };
 extern MDNSClass MDNS;
 
 // ---- the simulated OTA slots (test/sim/sim.cpp drives these)
@@ -153,9 +157,15 @@ struct ElegantOTAClass {
   int loopCalls = 0;  // must keep running during an update, like web.handleClient()
   void begin(WebServer *) {}
   void loop() { loopCalls++; }
-  void onStart(std::function<void()>) {}
-  void onEnd(std::function<void(bool)>) {}
+  std::function<void()> start;
+  std::function<void(size_t, size_t)> progress;
+  std::function<void(bool)> end;
+  void onStart(std::function<void()> f) { start = f; }
+  void onProgress(std::function<void(size_t, size_t)> f) { progress = f; }
+  void onEnd(std::function<void(bool)> f) { end = f; }
 };
+struct UpdateClass { int aborts = 0; void abort() { aborts++; } };
+inline UpdateClass Update;
 extern ElegantOTAClass ElegantOTA;
 #define ESP_BT_CONTROLLER_STATUS_IDLE 0
 #define ESP_BT_MODE_BTDM 0

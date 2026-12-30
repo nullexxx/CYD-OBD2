@@ -87,6 +87,9 @@ struct Car {
   bool hdrPadded = false;       // headers-on replies print the raw frame (DLC, ISO-TP byte, padding)
   bool ignoreAth1 = false;      // a clone that accepts ATH1 but never shows headers
   bool bcastNoVin = false;      // the car does not answer 0902 on the broadcast address
+  bool storedBusy = false;      // only 03 answered with 7F0378
+  bool pendingBusy = false;     // only 07 answered with 7F0778
+  bool pendingDead = false;     // 07 fails outright
   bool respPending = false;     // 03/07 answered with 7F0778 (response pending) instead of data
   int wrongDpn = 0;
   bool whole = false;           // internal: hand back the reply unsplit
@@ -245,6 +248,9 @@ static std::string elm327(std::string c) {
     std::string d = p == 2 ? hex({car.ff >> 8, car.ff}) : pid(p);
     return d.empty() ? "NO DATA\r" : isoTp(hex({0x42, p, 0}) + d);
   }
+  if (car.storedBusy && svc == 0x03) return "7F0378\r";
+  if (car.pendingBusy && svc == 0x07) return "7F0778\r";
+  if (car.pendingDead && svc == 0x07) return "UNABLE TO CONNECT\r";
   if (car.respPending && (svc == 0x03 || svc == 0x07)) return "7F0778\r";  // response pending: no data yet
   if (svc == 0x03) return isoTp(codes(0x43, car.stored));
   if (svc == 0x07) return isoTp(codes(0x47, car.pending));
@@ -855,9 +861,25 @@ int main() {
   car.respPending = true; car.stored.clear(); boot(); tab(PG_CODES);  // stored empty: the MIL count stays 0
   bool gone78 = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) gone78 = true;
-  check(!gone78 && sees("Pending list cut short. Try engine running."),
+  check(!gone78 && sees("Code list cut short. Try engine running."),
         "a 7F0778 reply marks nothing gone, and the cut-short note says so");
-  car.respPending = false; prefs.remove("hist");
+  // the stored list alone unreadable, and the 0101 count too: nothing left to compare with
+  car.respPending = false; car.stored = {0x0420}; prefs.remove("hist"); boot();
+  car.storedBusy = true; car.badMon = true; car.stored.clear(); boot(); tab(PG_CODES);
+  bool goneBusy = false;
+  for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) goneBusy = true;
+  check(dtcCount == 0 && !sees("No trouble codes"), "an unreadable stored list is never shown as \"No trouble codes\"");
+  check(histCount == 1 && !goneBusy && sees("Code list cut short. Try engine running."),
+        "an unreadable stored list marks nothing gone, even without the code count");
+  car.storedBusy = false; car.badMon = false; prefs.remove("hist");
+  car.pendingBusy = true; boot(); tft.texts.clear(); tab(PG_CODES);
+  check(dtcCount == 0 && !sees("No trouble codes") && sees("Pending list cut short. Try engine running."),
+        "an unreadable pending list is never shown as \"No trouble codes\"");
+  car.pendingBusy = false; car.pendingDead = true; boot(); tft.texts.clear(); tab(PG_CODES);
+  check(!sees("No trouble codes") && sees("Pending codes not read. Try again."),
+        "a pending request without a usable answer is never shown as \"No trouble codes\"");
+  car.pendingDead = false; boot(); tft.texts.clear(); tab(PG_CODES);
+  check(sees("No trouble codes"), "a clean car still says \"No trouble codes\"");
 
   // the alert strip must not clip the buttons when there is no alert
   car.coolC = 88; car.ecuV = 0; tab(PG_LINK); run(3000);
@@ -904,6 +926,7 @@ int main() {
   enterHome();
   check(state == ST_HOME && portalActive && simWifi.apUp && simWifi.apSsid == "Honda-OBD-Setup" && simWifi.apPass == "hondaobd",
         "nothing saved: the setup AP comes up (WPA2, not open)");
+  check(MDNS.begins == 0, "mDNS is not started before there is a network to announce on");
   check(simWifi.scanning, "the AP's own scan starts with the AP (the form's list fills while the phone types)");
   check(dns.started, "the DNS server answers every name, so the phone's captive portal opens");
   check(web.stops >= 1 && portalWeb.begins >= 1, "only the form server listens while the AP is up (no /update)");
@@ -924,6 +947,7 @@ int main() {
   check(portalWeb.body.indexOf("Honda OBD WiFi setup") >= 0 && portalWeb.body.indexOf("/wifi/connect") >= 0 &&
         portalWeb.body.indexOf("name='custom'") >= 0,
         "the setup form is served on the AP, with a typed-name field for hidden networks");
+  check(portalWeb.body.indexOf(".catch(()=>setTimeout(poll") >= 0, "a lost scan poll is asked again (the AP leaves its channel to scan)");
   // the scan endpoint answers with the networks found, JSON-escaped (not html-escaped)
   portalScanN = 1;
   portalScanSsid[0] = "A&B\"C\\D";
@@ -949,6 +973,7 @@ int main() {
   check(portalPrefs.getUChar("n", 0) == 1 && portalPrefs.getString("s0", "") == "HomeWiFi" &&
         portalPrefs.getString("p0", "") == "secret123",
         "the network is saved in the picker's NVS layout once it joins");
+  check(MDNS.begins == 1, "mDNS (honda-obd.local) starts on the first join");
   check(prefs.getUChar("n", 0) == 0 && prefs.getString("s0", "") == "",
         "the global cydobd namespace is never touched with the network keys");
 
@@ -988,12 +1013,16 @@ int main() {
   run(2500);  // the one saved network fails fast
   check(portalRoundFailed && sees("No saved network joined.") && !portalActive,
         "a failed round ends on the screen and waits (the AP stays down)");
+  tft.texts.clear(); drawHome();
+  check(sees("Tap WIFI to set WiFi up from a phone,") && !sees("Tap WIFI to try the saved networks again."),
+        "the screen says what WIFI will do next: open the setup page");
   tap(160, 218);  // WIFI: the list just failed -> the setup page opens
   check(portalActive && simWifi.apUp, "WIFI after a failed round opens the setup page (no lockout)");
   // a new network with a wrong password: tried, fails, and the saved list is untouched
   portalWeb.args["ssid"] = "WrongPw";
   portalWeb.args["pass"] = "bad";
   handlePortalConnect();
+  check(portalWeb.body.indexOf("tap WIFI on the CYD") >= 0, "the reply says how to get the setup page back");
   check(simWifi.connects.size() == 2 && simWifi.connects[0] == "HomeWiFi" && simWifi.connects[1] == "WrongPw",
         "the wrongly-submitted network is tried first (the saved one second)");
   check(portalPrefs.getUChar("n", 0) == 1 && portalPrefs.getString("s0", "") == "HomeWiFi",
@@ -1076,6 +1105,27 @@ int main() {
   portalNvsClear();
   simWifi.scanNets.clear();
 
+  // ---- a scan that comes back empty is tried again, a mesh's repeated name is listed once
+  // with its best signal, and names keep their spaces
+  simWifi.scans = 0;
+  portalStartAp();
+  run(400);
+  check(!portalScanDone && simWifi.scans >= 2, "an empty scan is retried, not taken as \"no networks\"");
+  simWifi.scanNets = {{"Mesh", -70}, {" Spaced ", -50}, {"Mesh", -40}, {"", -30}};
+  run(600);
+  check(portalScanDone && portalScanN == 2 && portalScanSsid[0] == "Mesh" && portalScanRssi[0] == -40,
+        "a repeated name is listed once, with its strongest signal");
+  simWifi.connects.clear(); simWifi.status = WL_DISCONNECTED;
+  portalWeb.args["ssid"] = " Spaced "; portalWeb.args["pass"] = "x";
+  handlePortalConnect();
+  check(simWifi.connects.size() == 1 && simWifi.connects[0] == " Spaced ", "a picked name keeps its spaces");
+  portalRounds = false; portalCand = 0; portalWeb.args.clear();
+  simWifi.scanNets.clear(); simWifi.scans = 0;
+  portalStartAp();
+  run(3000);
+  check(portalScanDone && portalScanN == 0 && simWifi.scans == 4, "the empty-scan retries stop after three");
+  portalActive = false; simWifi.apUp = false; dns.stop();
+
   // ---- the pre-1.5 single-network layout still loads (from the picker's namespace)
   portalNvsClear();
   portalPrefs.putString("ssid", "OldLayout"); portalPrefs.putString("password", "oldpw");
@@ -1106,7 +1156,8 @@ int main() {
   // early return starved it (the update hung). The link-lost watchdog must also stand down.
   portalNvsClear();
   portalRounds = false; portalCand = 0;  // the WIFI retry's round is not part of this test
-  homeWifiUp = true; homeOtaRunning = true;
+  homeWifiUp = true;
+  ElegantOTA.start();  // what /ota/start does
   simWifi.status = WL_CONNECTED; portalLastStatus = WL_CONNECTED;  // no connect edge: already "home"
   int hc0 = web.handleClientCalls, ec0 = ElegantOTA.loopCalls;
   run(300);
@@ -1118,6 +1169,21 @@ int main() {
   homeOtaRunning = false;
   run(100);
   check(!homeWifiUp && sees("WiFi lost."), "after the update the link-lost check works again");
+  ec0 = ElegantOTA.loopCalls;
+  run(100);
+  check(ElegantOTA.loopCalls > ec0, "the restart after an update does not need the WiFi to stay up");
+  // an interrupted upload: ElegantOTA never reports it, so the CYD has to give up by itself
+  homeWifiUp = true; simWifi.status = WL_CONNECTED; portalLastStatus = WL_CONNECTED;
+  ElegantOTA.start();
+  run(25000);
+  ElegantOTA.progress(1000, 0);
+  run(25000);
+  check(homeOtaRunning && Update.aborts == 0, "a slow update that still makes progress is left alone");
+  tft.texts.clear();
+  run(10000);
+  check(!homeOtaRunning && Update.aborts == 1 && sees("Update interrupted"),
+        "an interrupted update is closed after 30 s, so the next one is accepted");
+  check(homeWifiUp && sees("http://honda-obd.local"), "and the home screen comes back");
 
   // ---- the escape hatch: VEHICLE answers even while the setup AP is up, so a half-finished
   // phone setup can never trap the CYD; WIFI stays ignored while the AP is up.
@@ -1132,11 +1198,24 @@ int main() {
   simRestarted = false;
   tap(160, 218);  // WIFI: ignored while the AP serves the form
   check(!simRestarted && portalActive, "WIFI is ignored while the AP is up");
+  // nobody joins the setup page: 3 minutes later the CYD tries the vehicle again. A phone
+  // on the page, or a tap, holds it.
+  simWifi.apClients = 1;
+  run(400000);
+  check(!simRestarted && portalActive, "a phone on the setup page: no restart while the user types");
+  simWifi.apClients = 0;
+  run(100000);
+  tap(160, 20);  // any tap counts
+  run(150000);
+  check(!simRestarted, "a tap anywhere starts the 3 minutes over");
+  run(40000);
+  check(simRestarted, "a setup page nobody opens does not keep the CYD from the vehicle for good");
+  simRestarted = false;
   portalActive = false; simWifi.apUp = false;
 
   // ---- no WiFi and no round: after 3 minutes the CYD goes back and tries the vehicle
-  // again (honda.14's behaviour, restored). A tap on WIFI resets the clock; the clock
-  // never runs while a round is in flight or while the setup AP is up.
+  // again (honda.14's behaviour, restored). A tap resets the clock; the clock never runs
+  // while a round is in flight or while a phone is on the setup page.
   portalNvsClear();
   portalRounds = false; portalCand = 0; homeWifiUp = false; portalNoNetSince = 0;
   simWifi.status = WL_DISCONNECTED; simWifi.apUp = false; simWifi.connects.clear();

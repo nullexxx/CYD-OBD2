@@ -7,7 +7,7 @@ sets itself up for the car it is plugged into.
 
 > **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects, reads live
 > values (~13 readings/s), reads the VIN and identifies the car from it, learns the engine's CAN address, and the
-> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.17)
+> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.18)
 > are new and only tested in the simulator so far. Driving features (gauge accuracy, trip, range), code read/clear and
 > the Accord are so far only tested in the simulator (`test/sim`).
 
@@ -156,10 +156,10 @@ Bring the CYD into the house to read its saved code history on your phone or com
   home mode.
 - **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
-- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept. **Previous firmware** on the same page (`/rollback`) — or the home screen's **PREVIOUS** button, which asks ROLL BACK / CANCEL — boots the other OTA slot, so a bad update can be undone from a phone, or from the screen itself when the WiFi is the broken part. The web pages are not offered while the setup hotspot is up; the on-screen **PREVIOUS** button still is.
+- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept. An interrupted upload leaves the old firmware installed; the CYD says so after 30 seconds, and you can try again. **Previous firmware** on the same page (`/rollback`) — or the home screen's **PREVIOUS** button, which asks ROLL BACK / CANCEL — boots the other OTA slot, so a bad update can be undone from a phone, or from the screen itself when the WiFi is the broken part. The web pages are not offered while the setup hotspot is up; the on-screen **PREVIOUS** button still is.
 - **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If WiFi never joins, the home
-  screen waits and **WIFI** retries; after 3 minutes with no WiFi and no tap, the CYD restarts into vehicle mode on
-  its own and tries the truck again.
+  screen waits and **WIFI** retries; after 3 minutes with no WiFi, no tap and no phone on the setup page, the CYD
+  restarts into vehicle mode on its own and tries the vehicle again.
 - **Display settings** (on the web page): **Invert colours** (for a panel that shows a negative picture) and **Rotate 180°** (USB on the left; touch follows, no recalibration needed). They take effect at once and are remembered.
 
 Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install a new version while the current one runs.

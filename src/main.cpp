@@ -34,12 +34,13 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <ElegantOTA.h>
+#include <Update.h>
 #include <esp_ota_ops.h>
 #include "esp_bt.h"
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.17"
+#define FW_VERSION "0.5.8-honda.18"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -1956,7 +1957,7 @@ static void readCodes(bool show = true) {
   milCount = 0;
   codesError = codesShort = false;
   codesNote = "";
-  bool pendingReadOk = false;
+  bool storedReadOk = true, pendingReadOk = false;
 
   // Mode 01 PID 01: check engine light + number of stored codes (per module). The ELM327
   // strips the CRs, so walk the bytes: a car whose computers each answer once would otherwise
@@ -1981,7 +1982,7 @@ static void readCodes(bool show = true) {
   if (!codesError) {
     s = elm.sendCommand_Blocking("03");
     Serial.printf("03 -> %d '%s'\n", s, elm.payload);
-    if (s == ELM_SUCCESS) parseDtcReply(elm.payload, 0x43, false);
+    if (s == ELM_SUCCESS) storedReadOk = parseDtcReply(elm.payload, 0x43, false);
     else if (s != ELM_NO_DATA) codesError = true;
 
     s = elm.sendCommand_Blocking("07");
@@ -1989,7 +1990,19 @@ static void readCodes(bool show = true) {
     pendingReadOk = s == ELM_NO_DATA;  // nothing pending: complete by definition
     if (s == ELM_SUCCESS) {
       pendingReadOk = parseDtcReply(elm.payload, 0x47, true);
-      if (!pendingReadOk) codesNote = "Pending list cut short. Try engine running.";
+      if (!pendingReadOk) {
+        codesShort = true;  // so the page can't say "No trouble codes"
+        codesNote = "Pending list cut short. Try engine running.";
+      }
+    } else if (!pendingReadOk) {  // no usable answer at all
+      codesShort = true;
+      codesNote = "Pending codes not read. Try again.";
+    }
+    if (!storedReadOk) {
+      // Not left to the count check below: that needs the 0101 reply, which can fail too.
+      pendingReadOk = false;
+      codesShort = true;
+      codesNote = "Code list cut short. Try engine running.";
     }
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
@@ -3098,11 +3111,14 @@ static WebServer web(80);
 static WebServer portalWeb(80);  // the setup form alone: it is the only listener while the AP is up
 static bool homeWifiUp = false;
 static bool homeOtaRunning = false;
+static uint32_t homeOtaAt = 0;      // last sign of life from the update in flight
+static const uint32_t HOME_OTA_IDLE_MS = 30000;   // an update silent for this long was interrupted
+static const uint32_t HOME_IDLE_MS = 180000;      // no WiFi, no phone, no taps: back to the vehicle
 static bool rollbackArmed = false;  // the rollback question is up (ROLL BACK / CANCEL drawn)
 static uint32_t rollbackArmAt = 0;
 
-// ---- WiFi setup: no on-screen keyboard any more. With no saved network (or none that
-// answers), the CYD becomes a WPA2-protected hotspot ("Honda-OBD-Setup"); a phone joining
+// ---- WiFi setup: no on-screen keyboard any more. With no saved network (or on a WIFI tap
+// after none of them joined), the CYD becomes a WPA2-protected hotspot ("Honda-OBD-Setup"); a phone joining
 // it is redirected to a form that scans for networks and takes the home WiFi's name and
 // password. Everything is served from a small HTML page; the scan runs in the background
 // so the form polls for results. Networks are stored in the same NVS namespace the old
@@ -3133,7 +3149,7 @@ static String portalStatus;           // one line of progress for the screen
 static uint8_t portalCand = 0;        // saved network being tried (0 = none)
 static uint8_t portalRoundN = 0;      // saved-network turns left in this round (0 = round over)
 static uint32_t portalTryAt = 0;      // when the current attempt started
-static uint32_t portalNoNetSince = 0; // when the no-WiFi clock started (0 = not running)
+static uint32_t portalNoNetSince = 0; // when the idle clock started (0 = not running), see homeIdleCheck
 static wl_status_t portalLastStatus = (wl_status_t)255;
 static int portalScanN = 0;           // networks the scan found (never more than the 16 arrays hold)
 static String portalScanSsid[16];
@@ -3499,12 +3515,16 @@ static void drawHome() {
     drawFit(String(portalStatus.length() ? portalStatus : "WiFi: connecting..."), 8, y, 2, W - 16);
     y += 24;
     tft.setTextColor(C_LABEL, C_BG);
-    tft.drawString("Tap WIFI to try the saved networks", 8, y, 2);
-    tft.drawString("again, or to set WiFi up from a phone.", 8, y + 18, 2);
+    if (portalRoundFailed) {  // what WIFI does next: see homeTap
+      tft.drawString("Tap WIFI to set WiFi up from a phone,", 8, y, 2);
+      tft.drawString("or VEHICLE to go back to the car.", 8, y + 18, 2);
+    } else {
+      tft.drawString("Tap WIFI to try the saved networks again.", 8, y, 2);
+    }
   }
   drawButton(HOME_BTNS[0], "VEHICLE", C_ACCENT);
   drawButton(HOME_BTNS[1], "WIFI", portalActive ? C_LABEL : C_TEXT);  // greyed while the phone is setting up
-  drawButton(HOME_BTNS[2], "PREVIOUS", rollbackArmed ? C_WARN : C_LABEL);
+  drawButton(HOME_BTNS[2], "PREVIOUS", C_LABEL);
 }
 
 // ------------------------------------------------------------------ phone WiFi setup (the portal)
@@ -3623,31 +3643,33 @@ static void portalOrderSaved() {
   portalSavedN = n;
 }
 
-// Drain the in-flight scan into the portal arrays. The driver can report more networks
-// than the arrays hold (24 in a busy apartment block): the count is capped at 16, so
-// nothing downstream ever reads out of bounds. Returns true while a scan is still in
-// flight or being retried; false when portalScanN is final and the caller may proceed.
+// Drain the in-flight scan into the portal arrays, one entry per name (a mesh or an
+// extender repeats its name once per radio). The driver can report more networks than the
+// arrays hold (24 in a busy apartment block): the list stops at 16, so nothing downstream
+// ever reads out of bounds. Returns true while a scan is still in flight or being retried;
+// false when portalScanN is final and the caller may proceed.
 static bool portalScanPending() {
   int found = WiFi.scanComplete();
-  if (found >= 0) {
-    portalScanN = found < 16 ? found : 16;
-    for (int i = 0; i < portalScanN; i++) {
-      portalScanSsid[i] = WiFi.SSID(i);
-      portalScanRssi[i] = WiFi.RSSI(i);
-    }
-    WiFi.scanDelete();
-    return false;
+  if (found == WIFI_SCAN_RUNNING) return true;
+  // A scan can "succeed" with zero results before the radio has settled; retry that, like
+  // a failed one, a few times before trusting "no networks here".
+  if (found <= 0 && portalScanLeft-- > 0) {
+    WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
+    return true;
   }
-  if (found == WIFI_SCAN_FAILED) {
-    // A scan can "succeed" with zero results before the radio has settled; retry a few
-    // times before trusting "no networks here".
-    if (portalScanLeft-- > 0) {
-      WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
-      return true;
-    }
-    return false;  // gave up: the caller proceeds with what it has (nothing)
+  portalScanN = 0;
+  for (int i = 0; i < found && portalScanN < 16; i++) {
+    String s = WiFi.SSID(i);
+    int r = WiFi.RSSI(i), k = 0;
+    if (!s.length()) continue;
+    while (k < portalScanN && portalScanSsid[k] != s) k++;
+    if (k == portalScanN) {
+      portalScanSsid[portalScanN] = s;
+      portalScanRssi[portalScanN++] = r;
+    } else if (r > portalScanRssi[k]) portalScanRssi[k] = r;
   }
-  return true;  // WIFI_SCAN_RUNNING
+  WiFi.scanDelete();
+  return false;
 }
 
 // Start the scan that orders the saved list (called with the radio in STA mode).
@@ -3682,6 +3704,7 @@ static void portalTryNextSaved() {
 static void portalBeginRound() {
   portalRounds = true;
   portalRoundFailed = false;
+  portalNoNetSince = 0;  // the idle clock starts when the round is over
   portalRoundN = (uint8_t)portalSavedN;
   portalTryNextSaved();
 }
@@ -3737,6 +3760,7 @@ static void portalStartAp() {
   portalActive = true;
   portalRounds = false;
   portalCand = 0;
+  portalNoNetSince = 0;
   // AP + STA, not AP alone: the STA side is what scans (a radio pinned to the AP channel
   // scans unreliably), so the form's list fills while the phone is joining and typing.
   WiFi.mode(WIFI_AP_STA);
@@ -3794,9 +3818,9 @@ static void handlePortalConnect() {
   String custom = portalWeb.arg("custom");
   custom.trim();
   if (custom.length()) ssid = custom;  // a typed name wins (hidden networks)
-  ssid.trim();
+  // A name picked from the list is used as it is: a space at either end is part of it.
   if (!ssid.length()) {
-    portalWeb.send(200, "text/html", portalPage("Type a network name."));
+    portalWeb.send(200, "text/html", portalPage("Pick a network or type its name. <a style='color:#2aa8ec' href='/'>Back</a>"));
     return;
   }
   // Not saved yet: the network is queued and tried first; it is written to NVS only once
@@ -3805,7 +3829,7 @@ static void handlePortalConnect() {
   portalPendingSsid = ssid;
   portalPendingPw = portalWeb.arg("pass");
   portalWeb.send(200, "text/html", portalPage("Trying " + htmlEscape(ssid) +
-                                              "...<br>If it doesn't work, join Honda-OBD-Setup again and try another network."));
+                                              "...<br>If it doesn't work, tap WIFI on the CYD to open this setup page again."));
   Serial.printf("Portal: joining \"%s\"\n", ssid.c_str());
   delay(300);  // let the phone see the reply before the AP goes down
   portalCloseAp();
@@ -3826,7 +3850,7 @@ static const char *PORTAL_HTML =
     "The CYD keeps it and tries to join right away.</p>"
     "<form method='post' action='/wifi/connect'>"
     "<select name='ssid' id='s'><option value=''>scanning...</option></select>"
-    "<input name='custom' id='c' placeholder='...or type the name here (hidden networks)' autocomplete='off'>"
+    "<input name='custom' id='c' placeholder='...or type the name here (hidden networks)' autocomplete='off' autocapitalize='none' autocorrect='off'>"
     "<input name='pass' type='password' placeholder='Password (leave empty for an open network)' autocomplete='off'>"
     "<button type='submit'>Connect</button></form>"
     "<script>"
@@ -3839,7 +3863,8 @@ static const char *PORTAL_HTML =
     "if(!d.networks.length){var o=document.createElement('option');o.value='';"
     "o.textContent='(no networks found - type the name below)';s.appendChild(o);return;}"
     "d.networks.forEach(n=>{var o=document.createElement('option');o.value=o.textContent=n;s.appendChild(o);});"
-    "});}"
+    // the hotspot goes off its channel while it scans, so a poll can get lost: ask again
+    "}).catch(()=>setTimeout(poll,1500));}"
     "poll();"
     "</script></main></body></html>";
 
@@ -3885,7 +3910,6 @@ static void handleRollback() {
 }
 
 static void homeStartServices() {
-  if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   // Two servers, one port, one listener at a time. `web` carries the dashboard, the
   // rollback page and ElegantOTA's /update; `portalWeb` carries the setup form alone
   // and is the only listener while the AP is up - so /update and /ota are not refused
@@ -3900,8 +3924,10 @@ static void homeStartServices() {
   ElegantOTA.onStart([]() {
     rollbackArmed = false;  // an update starting answers any open rollback question
     homeOtaRunning = true;
+    homeOtaAt = millis();
     showMessage("Updating firmware", "Receiving over WiFi...", "Don't unplug the CYD.");
   });
+  ElegantOTA.onProgress([](size_t, size_t) { homeOtaAt = millis(); });
   ElegantOTA.onEnd([](bool ok) {
     homeOtaRunning = false;
     if (ok) showMessage("Update done", "Restarting...", "", C_GOOD);
@@ -3934,8 +3960,8 @@ static void enterHome() {
 
   // A bare WIFI_STA at boot can leave the radio in a state where the first scan finds
   // nothing: the same full stop/restart the picker used.
+  WiFi.setHostname(HOSTNAME);  // before the radio starts: the core applies it then
   portalResetRadio();
-  WiFi.setHostname(HOSTNAME);
   homeWifiUp = false;
   portalNoNetSince = 0;  // the clock starts once a round fails or the link drops
   homeStartServices();
@@ -3946,7 +3972,29 @@ static void enterHome() {
   else portalStartAp();  // nothing saved: the phone setup page is the only way in
 }
 
+// Nobody is using home mode (no WiFi, no phone on the setup page, no taps): after 3 minutes
+// go back and try the vehicle again. Called only while idle; anything that happens zeroes
+// portalNoNetSince, and the clock starts over the next time this runs.
+static void homeIdleCheck() {
+  if (!portalNoNetSince) portalNoNetSince = millis();
+  if (millis() - portalNoNetSince <= HOME_IDLE_MS) return;
+  showMessage("No WiFi here", "Trying the vehicle again...", "", C_WARN);
+  delay(1500);
+  ESP.restart();
+}
+
 static void homeLoop() {
+  // An update that went quiet (phone gone, page closed): ElegantOTA never reports that, and
+  // refuses the next update while this one is open. The upload itself runs inside
+  // handleClient(), so this only ever sees the gaps before and after it.
+  if (homeOtaRunning && millis() - homeOtaAt > HOME_OTA_IDLE_MS) {
+    Update.abort();
+    homeOtaRunning = false;
+    showMessage("Update interrupted", "The old firmware is still installed.", "", C_BAD);
+    delay(2500);
+    drawHome();
+  }
+  ElegantOTA.loop();  // the restart after an update must not depend on the WiFi staying up
   // The rollback confirmation on screen: let it lapse back to the home screen.
   if (rollbackArmed && millis() - rollbackArmAt > 8000) {
     rollbackArmed = false;
@@ -3956,8 +4004,11 @@ static void homeLoop() {
   if (portalActive) {
     dns.processNextRequest();
     portalWeb.handleClient();
+    if (!portalActive) return;  // the form was just submitted: a round is running now
     // Fill the form's network list while the phone is typing (the scan started with the AP).
     if (!portalScanDone && !portalScanPending()) portalScanDone = true;
+    if (WiFi.softAPgetStationNum()) portalNoNetSince = 0;  // a phone is on the setup page
+    else homeIdleCheck();
     return;  // the phone is setting up: nothing else runs
   }
   // ---- joined? (the edge that ends a saved-network round)
@@ -3977,6 +4028,11 @@ static void homeLoop() {
       portalNoNetSince = 0;
       homeWifiUp = true;
       portalStatus = "";
+      static bool mdnsUp = false;  // started on the first join, once there is a network to announce on
+      if (!mdnsUp && MDNS.begin(HOSTNAME)) {
+        MDNS.addService("http", "tcp", 80);
+        mdnsUp = true;
+      }
       Serial.println("Home mode: WiFi up, " + WiFi.localIP().toString());
       drawHome();
       return;
@@ -4004,7 +4060,6 @@ static void homeLoop() {
   // while the upload runs - that is what hung honda.15's updates.
   if (homeWifiUp) {
     web.handleClient();
-    ElegantOTA.loop();
     if (!homeOtaRunning && st != WL_CONNECTED) {
       // The router rebooted or the CYD moved: say so and wait. A tap on WIFI retries.
       homeWifiUp = false;
@@ -4013,20 +4068,12 @@ static void homeLoop() {
       drawHome();
     }
   } else {
-    // ---- no WiFi and no round in flight: the no-WiFi clock only runs once a round has
-    // actually failed or the link has dropped - not during the first connect, and never
-    // while the setup AP is up (a tap on VEHICLE is the quick way out).
-    if (!portalNoNetSince) portalNoNetSince = millis();
-    if (millis() - portalNoNetSince > 180000) {
-      // Not at home after all: go back and try the truck again.
-      showMessage("No WiFi here", "Trying the vehicle again...", "", C_WARN);
-      delay(1500);
-      ESP.restart();
-    }
+    homeIdleCheck();  // the round failed or the link dropped
   }
 }
 
 static void homeTap(int x, int y) {
+  portalNoNetSince = 0;  // somebody is here: the idle clock starts over
   if (hit(HOME_BTNS[0], x, y)) {
     showMessage("Vehicle mode", "Restarting...");
     delay(500);
@@ -4065,7 +4112,6 @@ static void homeTap(int x, int y) {
     // password, a router whose password changed): retrying a list that just proved it
     // cannot join would loop forever and lock the form out.
     homeWifiUp = false;
-    portalNoNetSince = 0;  // the user is here: the no-WiFi clock starts over
     portalRounds = false;
     portalCand = 0;
     WiFi.disconnect(true);
