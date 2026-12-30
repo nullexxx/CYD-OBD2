@@ -129,6 +129,7 @@ struct SimOta {
   int runningSlot = 0;      // 0 = app0, 1 = app1
   int bootSlot = -1;        // the slot esp_ota_set_boot_partition() picked (-1 = none)
   bool restartRequested = false;
+  bool setBootFails = false;  // the other slot can't be booted (empty / half-written)
 };
 extern SimOta simOta;
 struct esp_partition_t { const char *label; uint32_t address; };
@@ -142,7 +143,11 @@ inline const esp_partition_t *esp_ota_get_next_update_partition(const esp_partit
   static esp_partition_t p0{"app0", 0x10000}, p1{"app1", 0x200000};
   return simOta.runningSlot == 0 ? &p1 : &p0;
 }
-inline esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { simOta.bootSlot = p->address == 0x10000 ? 0 : 1; return ESP_OK; }
+inline esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) {
+  if (simOta.setBootFails) return 0x101;  // an esp_err_t value, like a refused slot switch
+  simOta.bootSlot = p->address == 0x10000 ? 0 : 1;
+  return ESP_OK;
+}
 
 struct ElegantOTAClass {
   int loopCalls = 0;  // must keep running during an update, like web.handleClient()

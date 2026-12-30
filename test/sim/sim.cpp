@@ -913,6 +913,12 @@ int main() {
   run(400);
   check(portalScanDone && portalScanN == 2 && portalScanSsid[0] == "HomeWiFi",
         "the scan results reach the form's list while the AP is up");
+  // a poll that lands between scan completion and the drain must not stop the page polling
+  portalScanDone = false;
+  handlePortalScan();
+  check(portalWeb.body.indexOf("\"scanning\":true") >= 0,
+        "the form keeps polling until the results are drained into its list");
+  portalScanDone = true;
   // the form page is served on the portal server, with a free-text field for hidden networks
   handlePortalRoot();
   check(portalWeb.body.indexOf("Honda OBD WiFi setup") >= 0 && portalWeb.body.indexOf("/wifi/connect") >= 0 &&
@@ -995,6 +1001,36 @@ int main() {
   run(4000);  // WrongPw fails, then HomeWiFi fails: the round is over
   check(portalRoundFailed && portalPrefs.getString("s0", "") == "HomeWiFi" && portalPrefs.getUChar("n", 0) == 1,
         "after a failed round the saved list is exactly what it was (nothing evicted, nothing added)");
+
+  // ---- a network that never joined must never reach NVS: with five saved networks and a
+  // mistyped one in the in-memory list, the network that joins moves to the front and the
+  // other four stay exactly as they were (the join edge reloads NVS before remembering -
+  // otherwise the failed entry rides along and can evict a good one when the list is full).
+  portalNvsClear();
+  for (int i = 0; i < 5; i++) {
+    portalPrefs.putUChar("n", 5);
+    portalPrefs.putString(("s" + String(i)).c_str(), "Net" + String(i));
+    portalPrefs.putString(("p" + String(i)).c_str(), "pw" + String(i));
+  }
+  portalLoadSaved();
+  portalLastStatus = (wl_status_t)255;
+  homeWifiUp = false; portalRounds = false; portalCand = 0; portalRoundFailed = false;
+  simWifi.status = WL_CONNECT_FAILED; simWifi.connects.clear(); simWifi.scanNets.clear();
+  portalStartAp();  // the form lives on the AP; the submit closes it again
+  portalWeb.args["ssid"] = "Typo"; portalWeb.args["pass"] = "bad";
+  handlePortalConnect();  // Typo goes to the front: a round of six
+  check(portalSavedN == 6 && portalSavedSsid[0] == "Typo", "the mistyped network is tried first");
+  run(9000);  // Typo and Net0..Net3 fail in order; Net4's turn begins
+  check(simWifi.connects.size() == 6 && simWifi.connects[5] == "Net4",
+        "the six turns run in order: " + (simWifi.connects.size() == 6 ? simWifi.connects[5] : "?"));
+  simWifi.status = WL_CONNECTED;
+  run(100);
+  check(portalPrefs.getUChar("n", 0) == 5 && portalPrefs.getString("s0", "") == "Net4" &&
+        portalPrefs.getString("s4", "") == "Net3",
+        "the join saves only what joined: Net4 first, Net3 not evicted");
+  bool typo = false;
+  for (int i = 0; i < 5; i++) typo |= portalPrefs.getString(("s" + String(i)).c_str(), "") == "Typo";
+  check(!typo, "the network that never joined never reaches NVS");
 
   // ---- saved networks: strongest first, unseen last, fallthrough, fast-fail, and the
   // round ends on the screen - the AP does not open by itself, a WIFI tap is what opens it.
@@ -1136,20 +1172,37 @@ int main() {
   handleRollback();
   check(simOta.bootSlot == 0 && simRestarted, "rollback from slot 1 boots slot 0");
 
-  // ---- the on-screen PREVIOUS button: rollback without working WiFi. First tap asks,
-  // second acts; an untapped question lapses back to the home screen.
+  // ---- the on-screen PREVIOUS button: rollback without working WiFi. The question draws
+  // its own ROLL BACK / CANCEL buttons and VEHICLE stays put, so a stray press can't roll
+  // back; an untapped question lapses; a slot that can't be booted says so.
   portalLastStatus = WL_CONNECTED;
   homeWifiUp = true; simWifi.status = WL_CONNECTED;
   run(100);
   simOta.runningSlot = 0; simOta.bootSlot = -1; simRestarted = false;
   tap(266, 218);  // PREVIOUS: the question
-  check(rollbackArmed && sees("Roll back?") && simOta.bootSlot == -1 && !simRestarted,
-        "PREVIOUS asks for confirmation before rolling back");
-  tap(266, 218);  // PREVIOUS again: the act
+  check(rollbackArmed && sees("Roll back?") && sees("ROLL BACK") && sees("CANCEL") &&
+        simOta.bootSlot == -1 && !simRestarted,
+        "PREVIOUS asks for confirmation, with ROLL BACK and CANCEL on screen");
+  tap(266, 218);  // the same spot again: not a button while the question is up
+  check(rollbackArmed && simOta.bootSlot == -1 && !simRestarted,
+        "a stray second press on PREVIOUS does not roll back");
+  tap(235, 162);  // CANCEL
+  check(!rollbackArmed && simOta.bootSlot == -1 && !simRestarted, "CANCEL backs out");
+  tap(266, 218);  // PREVIOUS again
+  tap(85, 162);   // ROLL BACK
   check(simOta.bootSlot == 1 && simRestarted && !rollbackArmed,
-        "a second PREVIOUS tap boots the previous slot (rollback without WiFi)");
+        "ROLL BACK boots the previous slot (rollback without WiFi)");
+  // a slot that can't be booted: the button says so instead of restarting into the same one
+  simOta.runningSlot = 0; simOta.bootSlot = -1; simRestarted = false; simOta.setBootFails = true;
+  tap(266, 218);  // PREVIOUS
+  tap(85, 162);   // ROLL BACK
+  check(!simRestarted && simOta.bootSlot == -1 && sees("Rollback failed"),
+        "a slot that can't be booted: the button says so instead of restarting");
+  simOta.setBootFails = false;
+  run(100);
+  // the question lapses when nobody taps
   rollbackArmed = true; rollbackArmAt = millis();
-  run(9000);  // nobody taps: the question lapses
+  run(9000);
   check(!rollbackArmed, "an unanswered rollback question lapses back to the home screen");
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));

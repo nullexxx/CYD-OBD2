@@ -3434,6 +3434,9 @@ static void handleJson() {
 }
 
 static const Btn HOME_BTNS[3] = {{4, 200, 100, 36}, {110, 200, 100, 36}, {216, 200, 100, 36}};
+// The rollback question's own buttons: a stray press must not be able to roll back, so
+// ROLL BACK sits away from PREVIOUS and CANCEL backs out.
+static const Btn RB_CONFIRM[2] = {{20, 140, 130, 44}, {170, 140, 130, 44}};
 
 static void drawHome() {
   tft.fillScreen(C_BG);
@@ -3445,6 +3448,20 @@ static void drawHome() {
   tft.drawString("v" FW_VERSION, W - 8, 12, 2);
   tft.setTextDatum(TL_DATUM);
   int y = 40;
+  if (rollbackArmed) {
+    // The rollback question: the answer buttons are drawn, and VEHICLE stays where it
+    // always is, so the way out never moves while the question is up.
+    tft.setTextColor(C_WARN, C_BG);
+    tft.drawString("Roll back?", 8, y, 4);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString("Boot the previous firmware slot?", 8, y + 36, 2);
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("A bad update? Tap ROLL BACK.", 8, y + 56, 2);
+    drawButton(RB_CONFIRM[0], "ROLL BACK", C_BAD);
+    drawButton(RB_CONFIRM[1], "CANCEL", C_TEXT);
+    drawButton(HOME_BTNS[0], "VEHICLE", C_ACCENT);
+    return;
+  }
   if (homeWifiUp) {
     tft.setTextColor(C_GOOD, C_BG);
     drawFit(String("WiFi: ") + WiFi.SSID(), 8, y, 2, W - 16);
@@ -3758,9 +3775,11 @@ static void portalCloseAp() {
 }
 
 // The scan results, as JSON rows for the form's <select> (the page polls /wifi/scan).
+// "scanning" stays true until the results have been drained into the form's list: a poll
+// that lands between scan completion and the drain must not stop the page polling.
 static void handlePortalScan() {
   String j = "{\"scanning\":";
-  j += WiFi.scanComplete() == WIFI_SCAN_RUNNING ? "true" : "false";
+  j += portalScanDone ? "false" : "true";
   j += ",\"networks\":[";
   for (int i = 0; i < portalScanN; i++) {
     if (i) j += ",";
@@ -3944,8 +3963,14 @@ static void homeLoop() {
   if (st != portalLastStatus) {
     portalLastStatus = st;
     if (st == WL_CONNECTED) {
-      // The round is over: remember what worked and draw home.
-      portalRemember(portalSavedSsid[0], portalSavedPw[0]);
+      // The round is over: remember what worked and draw home. Save only what actually
+      // joined: the in-memory list may still hold the form's failed entry (and a round
+      // rotates it), so reload the saved list from NVS first and move the joined network
+      // to the front of THAT - otherwise a mistyped network rides along into NVS and can
+      // evict a good one when the list is full.
+      String js = portalSavedSsid[0], jp = portalSavedPw[0];
+      portalLoadSaved();
+      portalRemember(js, jp);
       portalRounds = false;
       portalRoundFailed = false;
       portalNoNetSince = 0;
@@ -4005,7 +4030,35 @@ static void homeTap(int x, int y) {
     showMessage("Vehicle mode", "Restarting...");
     delay(500);
     ESP.restart();
-  } else if (hit(HOME_BTNS[1], x, y) && !portalActive) {
+  }
+  if (rollbackArmed) {
+    // The question is up: only its buttons answer (VEHICLE above always does), so a
+    // stray press anywhere else - including where PREVIOUS was - changes nothing.
+    if (hit(RB_CONFIRM[0], x, y)) {
+      rollbackArmed = false;
+      const esp_partition_t *other = portalOtherSlot();
+      if (!other) {
+        showMessage("No previous firmware", "Nothing to roll back to.", "", C_BAD);
+        holdMessage();
+        drawHome();
+      } else if (esp_ota_set_boot_partition(other) != ESP_OK) {
+        // The other slot is empty or half-written: say so instead of restarting into
+        // the same firmware (the web handler checks this too).
+        showMessage("Rollback failed", "The previous slot can't be used.", "", C_BAD);
+        holdMessage();
+        drawHome();
+      } else {
+        showMessage("Rolling back", "Booting the previous firmware...", "", C_WARN);
+        delay(600);
+        ESP.restart();
+      }
+    } else if (hit(RB_CONFIRM[1], x, y)) {
+      rollbackArmed = false;
+      drawHome();
+    }
+    return;
+  }
+  if (hit(HOME_BTNS[1], x, y) && !portalActive) {
     // WIFI tapped: tear the connection down and try the saved list again - or open the
     // setup page when nothing is saved, or the last round just failed (a mistyped
     // password, a router whose password changed): retrying a list that just proved it
@@ -4022,26 +4075,11 @@ static void homeTap(int x, int y) {
     else portalBeginRound();
   } else if (hit(HOME_BTNS[2], x, y) && !homeOtaRunning) {
     // PREVIOUS: boot the previous firmware slot - the way back from a bad update when
-    // the WiFi itself is broken and /rollback can't be reached. Two taps: the first
-    // asks, the second acts, so a pocket tap can't roll back.
-    if (rollbackArmed) {
-      rollbackArmed = false;
-      const esp_partition_t *other = portalOtherSlot();
-      if (!other) {
-        showMessage("No previous firmware", "Nothing to roll back to.", "", C_BAD);
-        holdMessage();
-        drawHome();
-      } else {
-        showMessage("Rolling back", "Booting the previous firmware...", "", C_WARN);
-        delay(600);
-        esp_ota_set_boot_partition(other);
-        ESP.restart();
-      }
-    } else {
-      rollbackArmed = true;
-      rollbackArmAt = millis();
-      showMessage("Roll back?", "Tap PREVIOUS again to boot the", "previous firmware slot.", C_WARN);
-    }
+    // the WiFi itself is broken and /rollback can't be reached. The tap raises the
+    // question with its own ROLL BACK / CANCEL buttons; it lapses after 8 s.
+    rollbackArmed = true;
+    rollbackArmAt = millis();
+    drawHome();
   }
 }
 
