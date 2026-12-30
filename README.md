@@ -7,7 +7,7 @@ sets itself up for the car it is plugged into.
 
 > **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects, reads live
 > values (~13 readings/s), reads the VIN and identifies the car from it, learns the engine's CAN address, and the
-> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.16)
+> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.17)
 > are new and only tested in the simulator so far. Driving features (gauge accuracy, trip, range), code read/clear and
 > the Accord are so far only tested in the simulator (`test/sim`).
 

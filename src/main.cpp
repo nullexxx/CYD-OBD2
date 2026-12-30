@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.16"
+#define FW_VERSION "0.5.8-honda.17"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -3098,7 +3098,7 @@ static WebServer web(80);
 static WebServer portalWeb(80);  // the setup form alone: it is the only listener while the AP is up
 static bool homeWifiUp = false;
 static bool homeOtaRunning = false;
-static bool rollbackArmed = false;  // PREVIOUS tapped once: the next PREVIOUS tap rolls back
+static bool rollbackArmed = false;  // the rollback question is up (ROLL BACK / CANCEL drawn)
 static uint32_t rollbackArmAt = 0;
 
 // ---- WiFi setup: no on-screen keyboard any more. With no saved network (or none that
@@ -3898,6 +3898,7 @@ static void homeStartServices() {
   web.on("/rollback", HTTP_POST, handleRollback);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() {
+    rollbackArmed = false;  // an update starting answers any open rollback question
     homeOtaRunning = true;
     showMessage("Updating firmware", "Receiving over WiFi...", "Don't unplug the CYD.");
   });
