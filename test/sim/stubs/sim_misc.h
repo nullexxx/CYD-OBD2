@@ -153,7 +153,21 @@ inline esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) {
   return ESP_OK;
 }
 
+struct UpdateClass {
+  int aborts = 0;
+  bool running = false;
+  void abort() { aborts++; running = false; }
+  bool isRunning() { return running; }
+};
+inline UpdateClass Update;
 struct ElegantOTAClass {
+  // GET /ota/start, in the library's order: the callback, then Update.begin(), which refuses
+  // while an update is open. Returns whether the update was accepted.
+  bool request() {
+    start();
+    if (Update.running) return false;
+    return Update.running = true;
+  }
   int loopCalls = 0;  // must keep running during an update, like web.handleClient()
   void begin(WebServer *) {}
   void loop() { loopCalls++; }
@@ -164,8 +178,6 @@ struct ElegantOTAClass {
   void onProgress(std::function<void(size_t, size_t)> f) { progress = f; }
   void onEnd(std::function<void(bool)> f) { end = f; }
 };
-struct UpdateClass { int aborts = 0; void abort() { aborts++; } };
-inline UpdateClass Update;
 extern ElegantOTAClass ElegantOTA;
 #define ESP_BT_CONTROLLER_STATUS_IDLE 0
 #define ESP_BT_MODE_BTDM 0

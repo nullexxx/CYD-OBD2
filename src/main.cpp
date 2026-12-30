@@ -40,7 +40,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.18"
+#define FW_VERSION "0.5.8-honda.19"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -1167,6 +1167,7 @@ static bool codesRead = false;
 static bool codesError = false;
 static int milState = -1;  // -1 unknown, 0 off, 1 on
 static int milCount = 0;
+static int dtcRepeats = 0;  // stored codes listed again by a second module: milCount counts those too
 static String codesNote;
 static bool codesShort = false;  // the adapter did not pass on all of them
 
@@ -1384,16 +1385,18 @@ static void dtcFromBytes(uint8_t a, uint8_t b, char code[6]) {
   snprintf(code, 6, "%c%d%X%02X", TYPE[a >> 6], (a >> 4) & 3, a & 0x0F, b);
 }
 
-static void addDtc(uint8_t a, uint8_t b, bool pending) {
-  if (a == 0 && b == 0) return;  // padding
+// Returns whether the code was on the list already.
+static bool addDtc(uint8_t a, uint8_t b, bool pending) {
+  if (a == 0 && b == 0) return false;  // padding
   char code[6];
   dtcFromBytes(a, b, code);
   for (int i = 0; i < dtcCount; i++)
-    if (strcmp(dtcs[i].code, code) == 0) return;  // already listed (stored beats pending)
-  if (dtcCount >= (int)(sizeof(dtcs) / sizeof(dtcs[0]))) return;
+    if (strcmp(dtcs[i].code, code) == 0) return true;  // already listed (stored beats pending)
+  if (dtcCount >= (int)(sizeof(dtcs) / sizeof(dtcs[0]))) return false;
   strcpy(dtcs[dtcCount].code, code);
   dtcs[dtcCount].pending = pending;
   dtcCount++;
+  return false;
 }
 
 // Parse a Mode 03 / 07 reply. ELMduino's own parser assumes the CAN layout, so this
@@ -1555,8 +1558,15 @@ static int longReply(const char *request, uint8_t target, uint8_t *out, int maxO
 // Mode 03 / 07 reply.
 //   J1850 / ISO: 7-byte frames "43 a1 b1 a2 b2 a3 b3", one per 3 codes (and per module), padded with 00 00.
 //   CAN:         "43 <count> a1 b1 ...", one block per module.
-// Returns how many of the announced codes were missing from the reply (cut short by the adapter).
-static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending);
+// A module may also answer "7F 03 xx", alone or between the lists of the others: xx = 78 means
+// "busy, the list follows", anything else means that module has no list to give.
+struct DtcParse {
+  int missing = 0;     // announced codes that are not in the reply (cut short by the adapter)
+  int repeats = 0;     // codes that were on the list already
+  bool heard = false;  // at least one list came
+  bool owed = false;   // a module said "busy" and no list came after that
+};
+static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending);
 
 // Returns whether the list came through complete: a reply cut short by the adapter is
 // retried by hand, and if that fails too the caller must not treat the list as authoritative
@@ -1566,31 +1576,42 @@ static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending);
 static bool parseDtcReply(const char *payload, uint8_t svc, bool pending) {
   uint8_t b[128];
   int n0 = payloadBytes(payload, b, sizeof(b));
-  if (n0 < 2 || b[0] != svc) return false;
-  int missing = parseDtcBytes(b, n0, svc, pending);
+  if (n0 < 2) return false;
+  DtcParse r = parseDtcBytes(b, n0, svc, pending);
+  if (!pending) dtcRepeats = r.repeats;
+  int missing = r.missing;
   if (missing) {
     int n = longReply(svc == 0x43 ? "03" : "07", engAddr, b, sizeof(b));  // get the rest ourselves
     if (n < 2 || b[0] != svc) return false;  // the by-hand read brought nothing: still incomplete
-    missing = parseDtcBytes(b, n, svc, pending);  // the whole list again: dedup keeps it honest
+    missing = parseDtcBytes(b, n, svc, pending).missing;  // the whole list again: dedup keeps it honest
   }
-  return missing == 0;
+  return r.heard && !r.owed && missing == 0;
 }
 
-static int parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
-  int i = 0, missing = 0;
-  while (i < n && b[i] == svc) {
+static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
+  DtcParse r;
+  int i = 0;
+  while (i < n) {
+    if (b[i] == 0x7F && i + 2 < n && b[i + 1] == svc - 0x40) {
+      if (b[i + 2] == 0x78) r.owed = true;
+      i += 3;
+      continue;
+    }
+    if (b[i] != svc) break;
+    r.heard = true;
+    r.owed = false;
     if (isCan) {
-      int cnt = i + 1 < n ? b[i + 1] : 0;
+      int cnt = i + 1 < n ? b[i + 1] : 1;  // cut off before the count: at least that is missing
       int k = 0;
-      for (; k < cnt && i + 3 + k * 2 < n; k++) addDtc(b[i + 2 + k * 2], b[i + 3 + k * 2], pending);
-      missing += cnt - k;
+      for (; k < cnt && i + 3 + k * 2 < n; k++) r.repeats += addDtc(b[i + 2 + k * 2], b[i + 3 + k * 2], pending);
+      r.missing += cnt - k;
       i += 2 + k * 2;
     } else {
-      for (int k = 1; k + 1 < 7 && i + k + 1 < n; k += 2) addDtc(b[i + k], b[i + k + 1], pending);
+      for (int k = 1; k + 1 < 7 && i + k + 1 < n; k += 2) r.repeats += addDtc(b[i + k], b[i + k + 1], pending);
       i += 7;
     }
   }
-  return missing;
+  return r;
 }
 
 // GM CAN trucks (6L80 etc.): Mode 22 PID 1940 from the transmission module at CAN id 7E2,
@@ -1955,6 +1976,7 @@ static void readCodes(bool show = true) {
   dtcCount = 0;
   milState = -1;
   milCount = 0;
+  dtcRepeats = 0;
   codesError = codesShort = false;
   codesNote = "";
   bool storedReadOk = true, pendingReadOk = false;
@@ -1984,6 +2006,9 @@ static void readCodes(bool show = true) {
     Serial.printf("03 -> %d '%s'\n", s, elm.payload);
     if (s == ELM_SUCCESS) storedReadOk = parseDtcReply(elm.payload, 0x43, false);
     else if (s != ELM_NO_DATA) codesError = true;
+    // Silence means "no codes" only from a car that is answering: with the key just off,
+    // everything comes back NO DATA.
+    else if (milState < 0) storedReadOk = false;
 
     s = elm.sendCommand_Blocking("07");
     Serial.printf("07 -> %d '%s'\n", s, elm.payload);
@@ -2002,7 +2027,7 @@ static void readCodes(bool show = true) {
       // Not left to the count check below: that needs the 0101 reply, which can fail too.
       pendingReadOk = false;
       codesShort = true;
-      codesNote = "Code list cut short. Try engine running.";
+      codesNote = "Stored codes not read. Try engine running.";
     }
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
@@ -2011,8 +2036,9 @@ static void readCodes(bool show = true) {
     int nStored = 0;
     for (int i = 0; i < dtcCount; i++) nStored += !dtcs[i].pending;
     bool anyStored = nStored > 0;
-    if (nStored < milCount) {  // some clone adapters pass on only the first two codes
-      codesNote = String("Got ") + nStored + " of " + milCount + " codes. Try engine running.";
+    int nListed = nStored + dtcRepeats;  // the car counts a code once per module that has it
+    if (nListed < milCount) {  // some clone adapters pass on only the first two codes
+      codesNote = String("Got ") + nListed + " of " + milCount + " codes. Try engine running.";
       codesShort = true;
       pendingReadOk = false;  // so don't mark the missing ones as gone
     }
@@ -2046,7 +2072,8 @@ static void clearCodes() {
     histMarkCleared();  // the history keeps them, marked as cleared
     delay(500);
     readCodes();        // show what is left
-    if (!codesShort) codesNote = "Codes cleared. History keeps a record.";
+    codesNote = codesError || codesShort ? "Cleared, but not fully read back. Tap READ."
+                                         : "Codes cleared. History keeps a record.";
   } else {
     codesRead = true;
     codesError = true;
@@ -3509,7 +3536,7 @@ static void drawHome() {
     y += 58;
     tft.setTextColor(C_LABEL, C_BG);
     tft.drawString("The page takes your home WiFi's name", 8, y, 2);
-    tft.drawString("and password. The CYD keeps them.", 8, y + 18, 2);
+    tft.drawString("and password, and keeps them if they work.", 8, y + 18, 2);
   } else {
     tft.setTextColor(C_WARN, C_BG);
     drawFit(String(portalStatus.length() ? portalStatus : "WiFi: connecting..."), 8, y, 2, W - 16);
@@ -3829,7 +3856,7 @@ static void handlePortalConnect() {
   portalPendingSsid = ssid;
   portalPendingPw = portalWeb.arg("pass");
   portalWeb.send(200, "text/html", portalPage("Trying " + htmlEscape(ssid) +
-                                              "...<br>If it doesn't work, tap WIFI on the CYD to open this setup page again."));
+                                              "...<br>Watch the CYD's screen. If it says that no network joined, tap WIFI on the CYD to open this setup page again."));
   Serial.printf("Portal: joining \"%s\"\n", ssid.c_str());
   delay(300);  // let the phone see the reply before the AP goes down
   portalCloseAp();
@@ -3847,7 +3874,7 @@ static const char *PORTAL_HTML =
     "button{width:100%;padding:12px;border:0;border-radius:8px;background:#2aa8ec;color:#06131c;font:inherit;font-weight:700;cursor:pointer}"
     "</style></head><body><main>"
     "<h1>Honda OBD WiFi setup</h1><p class='mu'>Pick the home WiFi and type its password. "
-    "The CYD keeps it and tries to join right away.</p>"
+    "The CYD tries it right away and keeps it once it has joined.</p>"
     "<form method='post' action='/wifi/connect'>"
     "<select name='ssid' id='s'><option value=''>scanning...</option></select>"
     "<input name='custom' id='c' placeholder='...or type the name here (hidden networks)' autocomplete='off' autocapitalize='none' autocorrect='off'>"
@@ -3922,6 +3949,9 @@ static void homeStartServices() {
   web.on("/rollback", HTTP_POST, handleRollback);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() {
+    // A new try after a dropped one: close the old update first, or ElegantOTA refuses this
+    // one as "already running" (it calls this before it opens the new update).
+    if (Update.isRunning()) Update.abort();
     rollbackArmed = false;  // an update starting answers any open rollback question
     homeOtaRunning = true;
     homeOtaAt = millis();

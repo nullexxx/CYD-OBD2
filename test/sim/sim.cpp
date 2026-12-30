@@ -89,6 +89,8 @@ struct Car {
   bool bcastNoVin = false;      // the car does not answer 0902 on the broadcast address
   bool storedBusy = false;      // only 03 answered with 7F0378
   bool pendingBusy = false;     // only 07 answered with 7F0778
+  bool allNoData = false;       // the car went silent (key just off)
+  bool twiceStored = false;     // two modules store the same P0420
   bool pendingDead = false;     // 07 fails outright
   bool respPending = false;     // 03/07 answered with 7F0778 (response pending) instead of data
   int wrongDpn = 0;
@@ -215,6 +217,9 @@ static std::string elm327(std::string c) {
   if (c.rfind("AT", 0) == 0) return "OK\r";
   car.log.push_back(c);
   if (c == "0101" && car.badMon) return "4102\r";  // a successful reply that parses as nothing
+  if (car.allNoData) return "NO DATA\r";
+  if (car.twiceStored && c == "0101") return "410181076565\r410181076565\r";
+  if (car.twiceStored && c == "03") return "43010420\r43010420\r";
   if (!car.caf) return rawCan(c);
   if (!car.keyOn) return "UNABLE TO CONNECT\r";
   // Pinned to a protocol this car does not use: an honest adapter hears nothing, and a
@@ -856,12 +861,29 @@ int main() {
   // an empty pending list that marks the saved codes gone (the first-reply check)
   check(!parseDtcReply("7F0778", 0x47, true) && !parseDtcReply("7F0778", 0x43, false),
         "a 7F0778 response-pending reply is refused as a code list");
+  // several modules, some of them busy or without a list
+  struct { const char *reply; uint8_t svc; bool whole; int codes; } lists[] = {
+    {"4300", 0x43, true, 0},                 {"43004300", 0x43, true, 0},
+    {"7F03784300", 0x43, true, 0},           {"7F037843010420", 0x43, true, 1},
+    {"43007F0378", 0x43, false, 0},          {"47007F0778", 0x47, false, 0},
+    {"43007F0311", 0x43, true, 0},           {"7F031143010420", 0x43, true, 1},
+    {"7F0311", 0x43, false, 0},              {"4301042043010420", 0x43, true, 1}};
+  bool wasCan = isCan; isCan = true;
+  for (auto &l : lists) {
+    dtcCount = 0;
+    bool whole = parseDtcReply(l.reply, l.svc, l.svc == 0x47);
+    check(whole == l.whole && dtcCount == l.codes, std::string("code list ") + l.reply + (l.whole ? ": complete, " : ": incomplete, ") + std::to_string(l.codes) + " codes");
+  }
+  const uint8_t cutOff[] = {0x43, 0x00, 0x43};
+  check(parseDtcBytes(cutOff, 3, 0x43, false).missing == 1, "a list cut off right before its count is incomplete");
+  check(dtcRepeats == 1, "a code stored by two modules is counted as the car counts it");
+  isCan = wasCan; dtcCount = 0;
   car.stored = {0x0420}; car.respPending = false; prefs.remove("hist"); boot();
   check(histCount == 1, "P0420 recorded before the pending test");
   car.respPending = true; car.stored.clear(); boot(); tab(PG_CODES);  // stored empty: the MIL count stays 0
   bool gone78 = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) gone78 = true;
-  check(!gone78 && sees("Code list cut short. Try engine running."),
+  check(!gone78 && sees("Stored codes not read. Try engine running."),
         "a 7F0778 reply marks nothing gone, and the cut-short note says so");
   // the stored list alone unreadable, and the 0101 count too: nothing left to compare with
   car.respPending = false; car.stored = {0x0420}; prefs.remove("hist"); boot();
@@ -869,9 +891,27 @@ int main() {
   bool goneBusy = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) goneBusy = true;
   check(dtcCount == 0 && !sees("No trouble codes"), "an unreadable stored list is never shown as \"No trouble codes\"");
-  check(histCount == 1 && !goneBusy && sees("Code list cut short. Try engine running."),
+  check(histCount == 1 && !goneBusy && sees("Stored codes not read. Try engine running."),
         "an unreadable stored list marks nothing gone, even without the code count");
   car.storedBusy = false; car.badMon = false; prefs.remove("hist");
+  // the key goes off just before READ: every request comes back NO DATA
+  car.stored = {0x0420}; boot(); car.allNoData = true;
+  tft.texts.clear(); readCodes();
+  bool goneOff = false;
+  for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) goneOff = true;
+  check(histCount == 1 && !goneOff, "a car that went silent marks no saved code gone");
+  check(!sees("No trouble codes") && sees("Stored codes not read. Try engine running."),
+        "a car that went silent is never shown as \"No trouble codes\"");
+  car.allNoData = false; car.twiceStored = true;
+  tft.texts.clear(); readCodes();
+  check(!sees("Got 1 of 2 codes. Try engine running.") && !codesShort && dtcCount == 1, "the same code in two modules is not reported as a missing one");
+  car.twiceStored = false;
+  // clearing works, but the list can't be read back
+  bool wasOn = car.engineOn; car.engineOn = false; car.pendingBusy = true;
+  tft.texts.clear(); clearCodes();
+  check(car.stored.empty() && codesNote == "Cleared, but not fully read back. Tap READ." && !sees("No trouble codes"),
+        "cleared but not read back: the note says both");
+  car.engineOn = wasOn; car.pendingBusy = false; prefs.remove("hist");
   car.pendingBusy = true; boot(); tft.texts.clear(); tab(PG_CODES);
   check(dtcCount == 0 && !sees("No trouble codes") && sees("Pending list cut short. Try engine running."),
         "an unreadable pending list is never shown as \"No trouble codes\"");
@@ -1157,7 +1197,7 @@ int main() {
   portalNvsClear();
   portalRounds = false; portalCand = 0;  // the WIFI retry's round is not part of this test
   homeWifiUp = true;
-  ElegantOTA.start();  // what /ota/start does
+  ElegantOTA.request();  // what /ota/start does
   simWifi.status = WL_CONNECTED; portalLastStatus = WL_CONNECTED;  // no connect edge: already "home"
   int hc0 = web.handleClientCalls, ec0 = ElegantOTA.loopCalls;
   run(300);
@@ -1166,7 +1206,7 @@ int main() {
   simWifi.status = WL_CONNECTION_LOST;
   run(200);
   check(homeWifiUp, "the link-lost watchdog stands down while an update is in flight");
-  homeOtaRunning = false;
+  Update.running = false; ElegantOTA.end(false);  // the update ends by itself, in the library's order
   run(100);
   check(!homeWifiUp && sees("WiFi lost."), "after the update the link-lost check works again");
   ec0 = ElegantOTA.loopCalls;
@@ -1174,7 +1214,7 @@ int main() {
   check(ElegantOTA.loopCalls > ec0, "the restart after an update does not need the WiFi to stay up");
   // an interrupted upload: ElegantOTA never reports it, so the CYD has to give up by itself
   homeWifiUp = true; simWifi.status = WL_CONNECTED; portalLastStatus = WL_CONNECTED;
-  ElegantOTA.start();
+  ElegantOTA.request();
   run(25000);
   ElegantOTA.progress(1000, 0);
   run(25000);
@@ -1184,6 +1224,9 @@ int main() {
   check(!homeOtaRunning && Update.aborts == 1 && sees("Update interrupted"),
         "an interrupted update is closed after 30 s, so the next one is accepted");
   check(homeWifiUp && sees("http://honda-obd.local"), "and the home screen comes back");
+  ElegantOTA.request();
+  check(ElegantOTA.request() && homeOtaRunning, "a retry straight after a dropped upload is accepted");
+  Update.abort(); homeOtaRunning = false; drawHome();
 
   // ---- the escape hatch: VEHICLE answers even while the setup AP is up, so a half-finished
   // phone setup can never trap the CYD; WIFI stays ignored while the AP is up.
