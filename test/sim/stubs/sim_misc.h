@@ -34,6 +34,13 @@ struct SimWifi {
   int radioResets = 0;          // mode OFF -> STA cycles
   bool softAPCalled = false;
   std::string apSsid, apPass;
+  // Scan gating: results exist only after scanNetworks() was called and the scan ran.
+  // A scan in flight reports WIFI_SCAN_RUNNING; the test lets it finish with run() or by
+  // setting scanning = false once scanNets/scanResult describe what it should find.
+  bool scanning = false;        // a scan is in flight (scanNetworks called, not yet drained)
+  uint32_t scanEndAt = 0;       // sim time the in-flight scan completes
+  bool scanFail = false;        // the in-flight scan will report failure (once)
+  bool scanHasResult = false;   // a completed scan's results are readable
 };
 extern SimWifi simWifi;
 
@@ -54,9 +61,26 @@ struct WiFiClass {
   bool disconnect(bool = false) { return true; }
   bool reconnect() { simWifi.reconnects++; return true; }
   void setHostname(const char *) {}
-  int16_t scanNetworks(bool = false, bool = false, bool = false, uint32_t = 300) { return 0; }
-  int16_t scanComplete() { return simWifi.scanResult; }
-  void scanDelete() {}
+  int16_t scanNetworks(bool = false, bool = false, bool = false, uint32_t = 300) {
+    simWifi.scanning = true;
+    simWifi.scanEndAt = millis() + 150;  // the sim's scans are quick; the logic is what matters
+    return 0;
+  }
+  int16_t scanComplete() {
+    if (simWifi.scanning) {
+      if (millis() < simWifi.scanEndAt) return WIFI_SCAN_RUNNING;
+      simWifi.scanning = false;
+      simWifi.scanHasResult = true;
+      simWifi.scanResult = simWifi.scanFail ? WIFI_SCAN_FAILED : (int16_t)simWifi.scanNets.size();
+      simWifi.scanFail = false;  // one failure, then the next scan can succeed (the retry path)
+    }
+    if (!simWifi.scanHasResult) return WIFI_SCAN_FAILED;  // no scan ran: nothing to trust
+    return simWifi.scanResult;
+  }
+  void scanDelete() {
+    simWifi.scanning = false;
+    simWifi.scanHasResult = false;
+  }
   String SSID(int i) { return i < (int)simWifi.scanNets.size() ? String(simWifi.scanNets[i].first) : String(); }
   int8_t RSSI(int i) { return i < (int)simWifi.scanNets.size() ? (int8_t)simWifi.scanNets[i].second : 0; }
   wl_status_t begin(const char *ssid, const char * = nullptr, int = 0) {
@@ -70,17 +94,22 @@ enum { HTTP_GET = 0, HTTP_POST = 1, HTTP_ANY = 2 };
 struct WebServer {
   String body;
   int method = HTTP_GET;
-  int begins = 0, stops = 0;  // listener toggles: only one server may listen at a time
+  int begins = 0, stops = 0;       // listener toggles: only one server may listen at a time
+  int handleClientCalls = 0;       // the tests check this keeps running during a firmware upload
+  int lastCode = 0;                // the code the last send() used (redirect checks)
+  std::string lastHeaderName, lastHeaderValue;
+  std::function<void()> notFound;  // registered by onNotFound (the captive-portal redirect)
   std::map<std::string, String> args;
   std::vector<std::pair<std::string, std::function<void()>>> routes;  // for the tests to drive
   WebServer(int) {}
   void on(const char *u, std::function<void()> fn) { routes.push_back({u, fn}); }
   void on(const char *u, int, std::function<void()> fn) { routes.push_back({u, fn}); }
+  void onNotFound(std::function<void()> fn) { notFound = fn; }
   void begin() { begins++; }
   void stop() { stops++; }
-  void handleClient() {}
-  void send(int, const char * = "", const String &b = "") { body = b; }
-  void sendHeader(const char *, const char *) {}
+  void handleClient() { handleClientCalls++; }
+  void send(int code, const char * = "", const String &b = "") { lastCode = code; body = b; }
+  void sendHeader(const char *n, const char *v) { lastHeaderName = n; lastHeaderValue = v; }
   bool hasArg(const char *k) { return args.count(k); }
   String arg(const char *k) { return args.count(k) ? args[k] : String(); }
 };
@@ -115,7 +144,13 @@ inline const esp_partition_t *esp_ota_get_next_update_partition(const esp_partit
 }
 inline esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { simOta.bootSlot = p->address == 0x10000 ? 0 : 1; return ESP_OK; }
 
-struct ElegantOTAClass { void begin(WebServer *) {} void loop() {} void onStart(std::function<void()>) {} void onEnd(std::function<void(bool)>) {} };
+struct ElegantOTAClass {
+  int loopCalls = 0;  // must keep running during an update, like web.handleClient()
+  void begin(WebServer *) {}
+  void loop() { loopCalls++; }
+  void onStart(std::function<void()>) {}
+  void onEnd(std::function<void(bool)>) {}
+};
 extern ElegantOTAClass ElegantOTA;
 #define ESP_BT_CONTROLLER_STATUS_IDLE 0
 #define ESP_BT_MODE_BTDM 0

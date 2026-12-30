@@ -412,6 +412,19 @@ static void boot() {
   car.log.clear();
   run(40000);
 }
+// Wipe the saved-network list out of the picker's NVS namespace ("wifiprov").
+static void portalNvsClear() {
+  portalPrefs.remove("n");
+  for (int i = 0; i < 10; i++) {
+    char k[4];
+    snprintf(k, sizeof k, "s%d", i);
+    portalPrefs.remove(k);
+    snprintf(k, sizeof k, "p%d", i);
+    portalPrefs.remove(k);
+  }
+  portalPrefs.remove("ssid");
+  portalPrefs.remove("password");
+}
 
 int main() {
   // ---- maths
@@ -446,6 +459,9 @@ int main() {
   check(rr.count == 7 && rr.notReady == 1 && rr.mil && rr.codes == 1, "readiness: two modules combined, 1 of 7 not ready");
 
   // ---- power up in the Element
+  // The stub's NVS is namespaced like hardware: open the firmware's namespace before
+  // seeding it (on a real board setup()'s prefs.begin() is the first thing that runs).
+  prefs.begin("cydobd", false);
   float aff[6] = {0.1f, 0, 0, 0, 0.1f, 0};
   prefs.putBytes("aff", aff, sizeof(aff));
   uint8_t mac[6] = {0, 0x1D, 0xA5, 1, 2, 3};
@@ -873,54 +889,124 @@ int main() {
         "a silent adapter: the step is abandoned after 3 tries and the ladder climbs");
   car.silent = false;
 
-  // ---- home mode: the phone setup portal (honda.15). enterHome() from the connect
+  // ---- home mode: the phone setup portal (honda.16). enterHome() from the connect
   // state; the saved-network and WiFi state are reset to a fresh boot.
   SerialBT.reachable = -1;
-  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
-  prefs.remove("ssid"); prefs.remove("password");
+  portalNvsClear();
+  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0");  // the global namespace must stay untouched
   simWifi.status = WL_DISCONNECTED; simWifi.apUp = false; simWifi.connects.clear(); simWifi.scanNets.clear();
-  simWifi.scanResult = 0;
+  simWifi.scanResult = 0; simWifi.scanning = false; simWifi.scanHasResult = false; simWifi.scanFail = false;
   portalActive = false; portalRounds = false; portalCand = 0; homeWifiUp = false;
+  portalScanDone = false; portalPending = false; portalRoundFailed = false; rollbackArmed = false;
   portalLastStatus = (wl_status_t)255; dns.stop();
+  portalWeb.args.clear();
   state = ST_CONNECT;
   enterHome();
   check(state == ST_HOME && portalActive && simWifi.apUp && simWifi.apSsid == "Honda-OBD-Setup" && simWifi.apPass == "hondaobd",
         "nothing saved: the setup AP comes up (WPA2, not open)");
+  check(simWifi.scanning, "the AP's own scan starts with the AP (the form's list fills while the phone types)");
   check(dns.started, "the DNS server answers every name, so the phone's captive portal opens");
   check(web.stops >= 1 && portalWeb.begins >= 1, "only the form server listens while the AP is up (no /update)");
   check(sees("hondaobd") && sees("192.168.4.1"), "the screen shows the AP's name, password and address");
-  // the form page is served on the portal server
+  // the AP's scan drains into the form's list while the phone is typing
+  simWifi.scanNets = {{"HomeWiFi", -40}, {"Neighbour", -70}};
+  run(400);
+  check(portalScanDone && portalScanN == 2 && portalScanSsid[0] == "HomeWiFi",
+        "the scan results reach the form's list while the AP is up");
+  // the form page is served on the portal server, with a free-text field for hidden networks
   handlePortalRoot();
-  check(portalWeb.body.indexOf("Honda OBD WiFi setup") >= 0 && portalWeb.body.indexOf("/wifi/connect") >= 0,
-        "the setup form is served on the AP");
-  // the scan endpoint answers with the networks found (the firmware's scan state)
-  portalScanN = 2;
-  portalScanSsid[0] = "HomeWiFi"; portalScanRssi[0] = -40;
-  portalScanSsid[1] = "Neighbour"; portalScanRssi[1] = -70;
-  simWifi.scanResult = 2;
+  check(portalWeb.body.indexOf("Honda OBD WiFi setup") >= 0 && portalWeb.body.indexOf("/wifi/connect") >= 0 &&
+        portalWeb.body.indexOf("name='custom'") >= 0,
+        "the setup form is served on the AP, with a typed-name field for hidden networks");
+  // the scan endpoint answers with the networks found, JSON-escaped (not html-escaped)
+  portalScanN = 1;
+  portalScanSsid[0] = "A&B\"C\\D";
   handlePortalScan();
-  check(portalWeb.body.indexOf("\"HomeWiFi\"") >= 0 && portalWeb.body.indexOf("Neighbour") >= 0 &&
-        portalWeb.body.indexOf("\"scanning\":false") >= 0,
-        "the scan endpoint lists the networks found");
-  // a form submit saves the network (same NVS keys as the picker) and joins it
+  check(portalWeb.body.indexOf("\"A&B\\\"C\\\\D\"") >= 0,
+        "the scan endpoint JSON-escapes SSIDs (quotes, backslashes and & survive)");
+  // any other path redirects to the form, so the phone's captive-portal popup opens
+  check(portalWeb.notFound != nullptr, "the form server has a not-found redirect registered");
+  if (portalWeb.notFound) portalWeb.notFound();
+  check(portalWeb.lastCode == 302 && portalWeb.lastHeaderValue == "http://192.168.4.1/",
+        "unknown paths redirect to the form (the captive-portal popup opens)");
+  // a form submit does NOT save yet: the network is tried first and saved only once it joins
   portalWeb.args["ssid"] = "HomeWiFi";
   portalWeb.args["pass"] = "secret123";
   handlePortalConnect();
-  check(prefs.getUChar("n", 0) == 1 && prefs.getString("s0", "") == "HomeWiFi" && prefs.getString("p0", "") == "secret123",
-        "a submitted network is saved in the picker's NVS layout");
-  check(!portalActive && !simWifi.apUp, "the AP goes down after a submit");
+  check(!portalActive && !simWifi.apUp && portalRounds && portalSavedSsid[0] == "HomeWiFi",
+        "the AP goes down after a submit and the submitted network is tried first");
+  check(portalPrefs.getUChar("n", 0) == 0, "a submitted network is NOT saved before it joins");
   check(portalWeb.stops >= 1 && web.begins >= 2, "the dashboard server is back once the AP is down");
   check(simWifi.connects.size() == 1 && simWifi.connects[0] == "HomeWiFi", "and the CYD joins the submitted network");
+  simWifi.status = WL_CONNECTED;
+  run(100);
+  check(portalPrefs.getUChar("n", 0) == 1 && portalPrefs.getString("s0", "") == "HomeWiFi" &&
+        portalPrefs.getString("p0", "") == "secret123",
+        "the network is saved in the picker's NVS layout once it joins");
+  check(prefs.getUChar("n", 0) == 0 && prefs.getString("s0", "") == "",
+        "the global cydobd namespace is never touched with the network keys");
+
+  // ---- the namespace is the fix for "saved networks not found after the swap": the
+  // picker's list lives in "wifiprov", and the global prefs (opened as "cydobd") neither
+  // sees nor writes it. A network saved before this release keeps working: no re-entry.
+  portalNvsClear();
+  prefs.putUChar("n", 3); prefs.putString("s0", "GhostNet"); prefs.putString("p0", "ghost");
+  portalLoadSaved();
+  check(portalSavedN == 0, "a list written under the wrong namespace (cydobd) is not picked up as saved");
+  portalPrefs.putUChar("n", 1);
+  portalPrefs.putString("s0", "PickerNet"); portalPrefs.putString("p0", "pickerpw");
+  portalLoadSaved();
+  check(portalSavedN == 1 && portalSavedSsid[0] == "PickerNet" && portalSavedPw[0] == "pickerpw",
+        "the picker's wifiprov list loads (a pre-swap network keeps working)");
+  check(prefs.getUChar("n", 0) == 3 && prefs.getString("s0", "") == "GhostNet",
+        "loading the saved list does not disturb the global namespace");
+  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0");
+
+  // ---- portalRemember force-writes even when the network is already first: the pending
+  // one lives in memory before NVS does, and a skipped write would leave it unsaved.
+  simNvsPuts = 0;
+  portalRemember("PickerNet", "pickerpw");
+  check(simNvsPuts > 0 && portalPrefs.getString("s0", "") == "PickerNet",
+        "remembering the front network still writes NVS (a pending network gets saved)");
+
+  // ---- one mistyped password must not lock the user out: a failed round marks itself,
+  // and the next WIFI tap opens the setup page instead of retrying a list that just failed.
+  portalNvsClear();
+  portalPrefs.putUChar("n", 1);
+  portalPrefs.putString("s0", "HomeWiFi"); portalPrefs.putString("p0", "pw");
+  portalLoadSaved();
+  portalLastStatus = (wl_status_t)255;
+  homeWifiUp = false; portalRounds = false; portalCand = 0;  // a fresh boot's worth of state
+  simWifi.status = WL_CONNECT_FAILED; simWifi.connects.clear();
+  portalBeginRound();
+  run(2500);  // the one saved network fails fast
+  check(portalRoundFailed && sees("No saved network joined.") && !portalActive,
+        "a failed round ends on the screen and waits (the AP stays down)");
+  tap(160, 218);  // WIFI: the list just failed -> the setup page opens
+  check(portalActive && simWifi.apUp, "WIFI after a failed round opens the setup page (no lockout)");
+  // a new network with a wrong password: tried, fails, and the saved list is untouched
+  portalWeb.args["ssid"] = "WrongPw";
+  portalWeb.args["pass"] = "bad";
+  handlePortalConnect();
+  check(simWifi.connects.size() == 2 && simWifi.connects[0] == "HomeWiFi" && simWifi.connects[1] == "WrongPw",
+        "the wrongly-submitted network is tried first (the saved one second)");
+  check(portalPrefs.getUChar("n", 0) == 1 && portalPrefs.getString("s0", "") == "HomeWiFi",
+        "a submitted network is not saved before it joins (the old list survives)");
+  run(4000);  // WrongPw fails, then HomeWiFi fails: the round is over
+  check(portalRoundFailed && portalPrefs.getString("s0", "") == "HomeWiFi" && portalPrefs.getUChar("n", 0) == 1,
+        "after a failed round the saved list is exactly what it was (nothing evicted, nothing added)");
 
   // ---- saved networks: strongest first, unseen last, fallthrough, fast-fail, and the
   // round ends on the screen - the AP does not open by itself, a WIFI tap is what opens it.
-  prefs.putUChar("n", 3);
-  prefs.putString("s0", "WeakNet"); prefs.putString("p0", "pw0");
-  prefs.putString("s1", "StrongNet"); prefs.putString("p1", "pw1");
-  prefs.putString("s2", "HiddenNet"); prefs.putString("p2", "pw2");  // the scan never sees it
+  portalNvsClear();
+  portalPrefs.putUChar("n", 3);
+  portalPrefs.putString("s0", "WeakNet"); portalPrefs.putString("p0", "pw0");
+  portalPrefs.putString("s1", "StrongNet"); portalPrefs.putString("p1", "pw1");
+  portalPrefs.putString("s2", "HiddenNet"); portalPrefs.putString("p2", "pw2");  // the scan never sees it
   simWifi.scanNets = {{"WeakNet", -80}, {"StrongNet", -30}};
-  simWifi.scanResult = 2;
+  simWifi.status = WL_DISCONNECTED;
   simWifi.connects.clear();
+  portalRoundFailed = false;
   tap(160, 218);  // WIFI: try the saved list again
   check(simWifi.connects.size() == 1 && simWifi.connects[0] == "StrongNet",
         "three saved networks: the strongest seen one is tried first (" + (simWifi.connects.size() ? simWifi.connects[0] : "none") + ")");
@@ -937,21 +1023,39 @@ int main() {
   check(!portalActive && !simWifi.apUp && sees("No saved network joined."),
         "every saved network failed: the screen says so and waits (the AP stays down)");
 
-  // ---- the pre-1.5 single-network layout still loads
-  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
-  prefs.putString("ssid", "OldLayout"); prefs.putString("password", "oldpw");
+  // ---- more networks in range than the arrays hold (24): the count is capped at 16 and
+  // nothing reads out of bounds (ASAN would catch it).
+  portalNvsClear();
+  simWifi.scanNets.clear();
+  for (int i = 0; i < 24; i++) simWifi.scanNets.push_back({"Net" + std::to_string(i), -30 - i});
+  simWifi.status = WL_DISCONNECTED; simWifi.connects.clear();
+  portalRoundFailed = false;
+  portalStartAp();
+  run(400);  // the AP's scan drains
+  check(portalScanN == 16 && portalScanDone, "24 networks in range: the scan count is capped at the 16 arrays hold");
+  handlePortalScan();
+  check(portalWeb.body.indexOf("\"Net15\"") >= 0 && portalWeb.body.indexOf("\"Net16\"") < 0,
+        "the capped list is served as the first 16 JSON rows only");
+  portalActive = false; simWifi.apUp = false; dns.stop(); portalScanDone = false;  // close the AP again
+  portalNvsClear();
+  simWifi.scanNets.clear();
+
+  // ---- the pre-1.5 single-network layout still loads (from the picker's namespace)
+  portalNvsClear();
+  portalPrefs.putString("ssid", "OldLayout"); portalPrefs.putString("password", "oldpw");
   portalLoadSaved();
   check(portalSavedN == 1 && portalSavedSsid[0] == "OldLayout" && portalSavedPw[0] == "oldpw",
         "the pre-1.5 ssid/password layout still loads");
   portalRemember("OldLayout", "newpw");
-  check(prefs.getUChar("n", 0) == 1 && prefs.getString("s0", "") == "OldLayout" && prefs.getString("p0", "") == "newpw",
+  check(portalPrefs.getUChar("n", 0) == 1 && portalPrefs.getString("s0", "") == "OldLayout" &&
+        portalPrefs.getString("p0", "") == "newpw",
         "a new password moves the network to the front in the new layout");
-  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
-  prefs.remove("ssid"); prefs.remove("password");
+  portalNvsClear();
 
   // ---- WiFi drops while connected: the screen says so and waits for a tap
-  prefs.putUChar("n", 1); prefs.putString("s0", "HomeWiFi"); prefs.putString("p0", "pw");
+  portalPrefs.putUChar("n", 1); portalPrefs.putString("s0", "HomeWiFi"); portalPrefs.putString("p0", "pw");
   portalLoadSaved();
+  portalLastStatus = (wl_status_t)255;
   simWifi.status = WL_CONNECTED; simWifi.connects.clear();
   run(100);
   check(homeWifiUp && sees("http://honda-obd.local"), "connected: the home screen draws");
@@ -961,9 +1065,27 @@ int main() {
   tap(160, 218);  // WIFI: retry
   check(simWifi.connects.size() >= 1 && simWifi.connects[0] == "HomeWiFi", "WIFI tap retries the saved network");
 
+  // ---- a firmware upload in flight: web.handleClient() and ElegantOTA.loop() must keep
+  // running - the upload is a separate POST /ota/upload after /ota/start, and honda.15's
+  // early return starved it (the update hung). The link-lost watchdog must also stand down.
+  portalNvsClear();
+  portalRounds = false; portalCand = 0;  // the WIFI retry's round is not part of this test
+  homeWifiUp = true; homeOtaRunning = true;
+  simWifi.status = WL_CONNECTED; portalLastStatus = WL_CONNECTED;  // no connect edge: already "home"
+  int hc0 = web.handleClientCalls, ec0 = ElegantOTA.loopCalls;
+  run(300);
+  check(web.handleClientCalls > hc0 && ElegantOTA.loopCalls > ec0,
+        "during a firmware upload the web server keeps serving (the /ota/upload POST gets through)");
+  simWifi.status = WL_CONNECTION_LOST;
+  run(200);
+  check(homeWifiUp, "the link-lost watchdog stands down while an update is in flight");
+  homeOtaRunning = false;
+  run(100);
+  check(!homeWifiUp && sees("WiFi lost."), "after the update the link-lost check works again");
+
   // ---- the escape hatch: VEHICLE answers even while the setup AP is up, so a half-finished
   // phone setup can never trap the CYD; WIFI stays ignored while the AP is up.
-  prefs.remove("n"); prefs.remove("s0"); prefs.remove("p0"); prefs.remove("s1"); prefs.remove("p1");
+  portalNvsClear();
   portalActive = false; portalRounds = false; portalCand = 0; homeWifiUp = false;
   simWifi.status = WL_DISCONNECTED; simWifi.apUp = false; simWifi.connects.clear();
   portalStartAp();
@@ -974,6 +1096,35 @@ int main() {
   simRestarted = false;
   tap(160, 218);  // WIFI: ignored while the AP serves the form
   check(!simRestarted && portalActive, "WIFI is ignored while the AP is up");
+  portalActive = false; simWifi.apUp = false;
+
+  // ---- no WiFi and no round: after 3 minutes the CYD goes back and tries the vehicle
+  // again (honda.14's behaviour, restored). A tap on WIFI resets the clock; the clock
+  // never runs while a round is in flight or while the setup AP is up.
+  portalNvsClear();
+  portalRounds = false; portalCand = 0; homeWifiUp = false; portalNoNetSince = 0;
+  simWifi.status = WL_DISCONNECTED; simWifi.apUp = false; simWifi.connects.clear();
+  portalLastStatus = (wl_status_t)255;
+  run(170000);
+  check(!simRestarted, "the first 170 s with no WiFi do not restart the CYD (a round may still be trying)");
+  run(150000);  // the clock has been running the whole time: 320 s now
+  check(simRestarted, "3 minutes with no WiFi: the CYD goes back and tries the vehicle again");
+  // the clock starts over on a WIFI tap: the same wait, then the tap, then another wait
+  simRestarted = false; simWifi.connects.clear(); portalNoNetSince = 0;
+  portalRounds = false; portalCand = 0; portalRoundFailed = false;  // a fresh failed round comes below
+  portalLastStatus = (wl_status_t)255;
+  portalPrefs.putUChar("n", 1); portalPrefs.putString("s0", "HomeWiFi"); portalPrefs.putString("p0", "pw");
+  simWifi.status = WL_CONNECT_FAILED;
+  run(100000);  // 100 s in, before the 3 minutes are up
+  tap(160, 218);  // WIFI: the user is here - try again, and the clock starts over
+  check(simWifi.connects.size() == 1 && simWifi.connects[0] == "HomeWiFi",
+        "WIFI tap retries the saved list while the no-WiFi clock runs");
+  run(2500);  // the single saved network fails: the round is over
+  check(portalRoundFailed && portalNoNetSince > 0, "the failed round starts the no-WiFi clock again");
+  run(150000);  // 150 s since the tap: under 3 minutes, so no restart yet
+  check(!simRestarted, "the clock restarted at the WIFI tap, not at the first failed attempt");
+  run(40000);  // 190 s since the tap: over
+  check(simRestarted, "the restarted clock fires 3 minutes after the tap");
 
   // ---- the rollback page: a confirmation first, then the other slot and a restart
   handleRollbackPage();
@@ -984,6 +1135,22 @@ int main() {
   simOta.runningSlot = 1; simOta.bootSlot = -1; simRestarted = false;
   handleRollback();
   check(simOta.bootSlot == 0 && simRestarted, "rollback from slot 1 boots slot 0");
+
+  // ---- the on-screen PREVIOUS button: rollback without working WiFi. First tap asks,
+  // second acts; an untapped question lapses back to the home screen.
+  portalLastStatus = WL_CONNECTED;
+  homeWifiUp = true; simWifi.status = WL_CONNECTED;
+  run(100);
+  simOta.runningSlot = 0; simOta.bootSlot = -1; simRestarted = false;
+  tap(266, 218);  // PREVIOUS: the question
+  check(rollbackArmed && sees("Roll back?") && simOta.bootSlot == -1 && !simRestarted,
+        "PREVIOUS asks for confirmation before rolling back");
+  tap(266, 218);  // PREVIOUS again: the act
+  check(simOta.bootSlot == 1 && simRestarted && !rollbackArmed,
+        "a second PREVIOUS tap boots the previous slot (rollback without WiFi)");
+  rollbackArmed = true; rollbackArmAt = millis();
+  run(9000);  // nobody taps: the question lapses
+  check(!rollbackArmed, "an unanswered rollback question lapses back to the home screen");
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));
   ::printf("\n%d passed, %d failed\n", passed, failed);

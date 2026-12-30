@@ -39,7 +39,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.15"
+#define FW_VERSION "0.5.8-honda.16"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -3098,20 +3098,25 @@ static WebServer web(80);
 static WebServer portalWeb(80);  // the setup form alone: it is the only listener while the AP is up
 static bool homeWifiUp = false;
 static bool homeOtaRunning = false;
+static bool rollbackArmed = false;  // PREVIOUS tapped once: the next PREVIOUS tap rolls back
+static uint32_t rollbackArmAt = 0;
 
 // ---- WiFi setup: no on-screen keyboard any more. With no saved network (or none that
 // answers), the CYD becomes a WPA2-protected hotspot ("Honda-OBD-Setup"); a phone joining
 // it is redirected to a form that scans for networks and takes the home WiFi's name and
 // password. Everything is served from a small HTML page; the scan runs in the background
-// so the form polls for results. Networks are stored in the same NVS keys the old
-// TouchWifiProvisioner picker used ("wifiprov": n, s0..s4, p0..p4), so a network entered
-// before the swap keeps working and a swap back keeps these.
+// so the form polls for results. Networks are stored in the same NVS namespace the old
+// TouchWifiProvisioner picker wrote ("wifiprov": n, s0..s4, p0..p4, or a pre-1.5
+// ssid/password), through portalPrefs - the global `prefs` is a different namespace, so
+// only this object sees the picker's list. A network entered before the swap keeps
+// working and a swap back keeps these.
 //
 // The same saved networks are tried with the same order the picker used (strongest first,
 // fallthrough, 15 s per network, fast-fail on wrong password / not found). The AP itself
-// only opens when nothing is saved at all (first run); after that a failed round just
-// waits on screen, and tapping WIFI retries the list or opens the setup page - so the
-// hotspot never appears by itself while the CYD sits somewhere it shouldn't be set up.
+// only opens when nothing is saved at all (first run), or when the saved list just failed
+// and WIFI is tapped - so the hotspot never appears by itself while the CYD sits somewhere
+// it shouldn't be set up. A network the form names is saved only once it actually joins:
+// one mistyped password can't evict the list that was working.
 static const char *AP_SSID = "Honda-OBD-Setup";
 static const char *AP_PASS = "hondaobd";  // the AP's own password: the form carries the home WiFi's, so an open AP would expose it
 static const unsigned long PORTAL_CONNECT_TIMEOUT_MS = 15000;  // one network's turn
@@ -3119,21 +3124,27 @@ static const unsigned long PORTAL_FAIL_FAST_MS = 1500;         // wrong password
 static const uint32_t PORTAL_SCAN_MS_PER_CHAN = 600;           // a full scan needs 6-7 s; 300 ms races the driver's hidden timeout
 static const int PORTAL_MAX_EMPTY_SCANS = 3;                   // a scan that "succeeds" with nothing is retried
 static const int PORTAL_MAX_SAVED = 5;                         // how many networks a form may save (the picker's number)
+static Preferences portalPrefs;       // "wifiprov": the picker's namespace, where saved networks live
 static DNSServer dns;
 static bool portalActive = false;     // the setup AP is up and serving
 static int portalScanLeft = 0;        // empty-scan retries still allowed
+static bool portalScanDone = false;   // the AP's scan has been drained into the form's list
 static String portalStatus;           // one line of progress for the screen
 static uint8_t portalCand = 0;        // saved network being tried (0 = none)
 static uint8_t portalRoundN = 0;      // saved-network turns left in this round (0 = round over)
 static uint32_t portalTryAt = 0;      // when the current attempt started
+static uint32_t portalNoNetSince = 0; // when the no-WiFi clock started (0 = not running)
 static wl_status_t portalLastStatus = (wl_status_t)255;
-static int portalScanN = 0;           // networks the scan found
+static int portalScanN = 0;           // networks the scan found (never more than the 16 arrays hold)
 static String portalScanSsid[16];
 static int portalScanRssi[16];
 static int portalSavedN = 0;          // saved networks when the last round started
 static String portalSavedSsid[10];
 static String portalSavedPw[10];
 static bool portalRounds = false;     // a saved-networks round is in progress
+static bool portalRoundFailed = false;  // the last round ended without joining anything
+static bool portalPending = false;    // a network the form named, saved only once it joins
+static String portalPendingSsid, portalPendingPw;
 
 static String htmlEscape(const String &s) {
   String o;
@@ -3145,6 +3156,26 @@ static String htmlEscape(const String &s) {
     else if (c == '&') o += "&amp;";
     else if (c == '"') o += "&quot;";
     else o += c;
+  }
+  return o;
+}
+
+// A JSON string body: quotes and backslashes doubled, control chars as \uXXXX. htmlEscape
+// is for HTML text - an SSID with a & or a " has to survive JSON intact (the form's scan
+// list is JSON, and a backslash there would break every row after it).
+static String jsonEscape(const String &s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') {
+      o += '\\';
+      o += c;
+    } else if ((unsigned char)c < 0x20) {
+      char b[7];
+      snprintf(b, sizeof b, "\\u%04x", c);
+      o += b;
+    } else o += c;
   }
   return o;
 }
@@ -3402,7 +3433,7 @@ static void handleJson() {
   web.send(200, "application/json", j);
 }
 
-static const Btn HOME_BTNS[2] = {{4, 200, 100, 36}, {110, 200, 100, 36}};
+static const Btn HOME_BTNS[3] = {{4, 200, 100, 36}, {110, 200, 100, 36}, {216, 200, 100, 36}};
 
 static void drawHome() {
   tft.fillScreen(C_BG);
@@ -3456,33 +3487,36 @@ static void drawHome() {
   }
   drawButton(HOME_BTNS[0], "VEHICLE", C_ACCENT);
   drawButton(HOME_BTNS[1], "WIFI", portalActive ? C_LABEL : C_TEXT);  // greyed while the phone is setting up
+  drawButton(HOME_BTNS[2], "PREVIOUS", rollbackArmed ? C_WARN : C_LABEL);
 }
 
 // ------------------------------------------------------------------ phone WiFi setup (the portal)
-// Saved networks live in the same NVS keys the on-screen picker used ("wifiprov": n,
+// Saved networks live in the NVS namespace the on-screen picker wrote ("wifiprov": n,
 // s0..s4, p0..p4; a pre-1.5 board may still have one network under "ssid"/"password"),
-// so a network entered before this release keeps working and a rollback keeps these.
+// read and written through portalPrefs - NOT through the global `prefs`, which is opened
+// as "cydobd" and never sees (or must not touch) the picker's list. A network entered
+// before this release keeps working and a rollback keeps these.
 
 // Load the saved list: strongest-first ordering happens later, at connect time.
 static int portalLoadSaved() {
   int n = 0;
-  if (prefs.getUChar("n", 0) || prefs.getBytesLength("n")) {
+  if (portalPrefs.getUChar("n", 0) || portalPrefs.getBytesLength("n")) {
     // the list layout: count under "n", slots s0..s4/p0..p4 (the picker only ever wrote 5)
-    int stored = prefs.getUChar("n", 0);
+    int stored = portalPrefs.getUChar("n", 0);
     if (stored > 10) stored = 10;  // a hand-edited count can't overflow the arrays
     for (int i = 0; i < stored && n < 10; i++) {
-      String s = prefs.getString(("s" + String(i)).c_str(), "");
+      String s = portalPrefs.getString(("s" + String(i)).c_str(), "");
       if (!s.length()) continue;  // skip empty slots
       portalSavedSsid[n] = s;
-      portalSavedPw[n] = prefs.getString(("p" + String(i)).c_str(), "");
+      portalSavedPw[n] = portalPrefs.getString(("p" + String(i)).c_str(), "");
       n++;
     }
   } else {
     // pre-1.5 layout: one network under "ssid"/"password"
-    String s = prefs.getString("ssid", "");
+    String s = portalPrefs.getString("ssid", "");
     if (s.length()) {
       portalSavedSsid[0] = s;
-      portalSavedPw[0] = prefs.getString("password", "");
+      portalSavedPw[0] = portalPrefs.getString("password", "");
       n = 1;
     }
   }
@@ -3490,10 +3524,11 @@ static int portalLoadSaved() {
   return n;
 }
 
-// Moves (or adds) the network to the front of the list, the same way the picker did: a
-// no-op write when it is already first with the same password (the common boot case).
+// Moves (or adds) the network to the front of the list and writes it out. Always writes,
+// even when the network is already first with the same password: the in-memory list can
+// hold a network NVS does not yet (the form's pending one), and a skipped write would
+// leave it unsaved - the picker's no-op shortcut is not safe here.
 static void portalRemember(const String &ssid, const String &password) {
-  if (portalSavedN && portalSavedSsid[0] == ssid && portalSavedPw[0] == password) return;
   String slist[10], plist[10];
   int n = 0;
   for (int i = 0; i < portalSavedN && n < 9; i++)
@@ -3509,14 +3544,14 @@ static void portalRemember(const String &ssid, const String &password) {
   portalSavedSsid[0] = ssid;
   portalSavedPw[0] = password;
   portalSavedN = n + 1;
-  prefs.putUChar("n", (uint8_t)(portalSavedN > PORTAL_MAX_SAVED ? PORTAL_MAX_SAVED : portalSavedN));
+  portalPrefs.putUChar("n", (uint8_t)(portalSavedN > PORTAL_MAX_SAVED ? PORTAL_MAX_SAVED : portalSavedN));
   for (int i = 0; i < portalSavedN && i < PORTAL_MAX_SAVED; i++) {
-    prefs.putString(("s" + String(i)).c_str(), portalSavedSsid[i]);
-    prefs.putString(("p" + String(i)).c_str(), portalSavedPw[i]);
+    portalPrefs.putString(("s" + String(i)).c_str(), portalSavedSsid[i]);
+    portalPrefs.putString(("p" + String(i)).c_str(), portalSavedPw[i]);
   }
   for (int i = portalSavedN; i < 10; i++) {
-    prefs.remove(("s" + String(i)).c_str());
-    prefs.remove(("p" + String(i)).c_str());
+    portalPrefs.remove(("s" + String(i)).c_str());
+    portalPrefs.remove(("p" + String(i)).c_str());
   }
   Serial.printf("Saved \"%s\" (%d networks)\n", ssid.c_str(), portalSavedN);
 }
@@ -3571,10 +3606,38 @@ static void portalOrderSaved() {
   portalSavedN = n;
 }
 
+// Drain the in-flight scan into the portal arrays. The driver can report more networks
+// than the arrays hold (24 in a busy apartment block): the count is capped at 16, so
+// nothing downstream ever reads out of bounds. Returns true while a scan is still in
+// flight or being retried; false when portalScanN is final and the caller may proceed.
+static bool portalScanPending() {
+  int found = WiFi.scanComplete();
+  if (found >= 0) {
+    portalScanN = found < 16 ? found : 16;
+    for (int i = 0; i < portalScanN; i++) {
+      portalScanSsid[i] = WiFi.SSID(i);
+      portalScanRssi[i] = WiFi.RSSI(i);
+    }
+    WiFi.scanDelete();
+    return false;
+  }
+  if (found == WIFI_SCAN_FAILED) {
+    // A scan can "succeed" with zero results before the radio has settled; retry a few
+    // times before trusting "no networks here".
+    if (portalScanLeft-- > 0) {
+      WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
+      return true;
+    }
+    return false;  // gave up: the caller proceeds with what it has (nothing)
+  }
+  return true;  // WIFI_SCAN_RUNNING
+}
+
 // Start the scan that orders the saved list (called with the radio in STA mode).
 static void portalStartSavedScan() {
   portalRounds = true;
   portalScanLeft = PORTAL_MAX_EMPTY_SCANS;
+  portalScanDone = false;
   portalScanN = 0;
   WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
   portalStatus = "Scanning for saved networks...";
@@ -3601,17 +3664,21 @@ static void portalTryNextSaved() {
 // Start a round: every saved network gets exactly one turn.
 static void portalBeginRound() {
   portalRounds = true;
+  portalRoundFailed = false;
   portalRoundN = (uint8_t)portalSavedN;
   portalTryNextSaved();
 }
 
 // Roll the list: the tried network goes to the back, the next one is tried. When the
 // round is over the screen says so and waits - the AP only opens on a WIFI tap (or when
-// nothing is saved at all), never by itself.
+// nothing is saved at all), never by itself. A round that joined nothing is marked
+// failed, so the next WIFI tap offers the setup page instead of retrying a list that
+// just proved it cannot join (a router whose password changed, say).
 static void portalNextSaved() {
   if (--portalRoundN == 0) {
     portalRounds = false;
     portalCand = 0;
+    portalRoundFailed = true;
     portalStatus = "No saved network joined.";
     drawHome();
     Serial.println("Saved-network round over: waiting for a tap");
@@ -3637,21 +3704,42 @@ static String portalPage(const String &msg) {
                 "<main style='max-width:420px;margin:0 auto;padding:24px 16px'>" + msg + "</main></body></html>");
 }
 
+// Put a network at the front of the in-memory list (the form's pending one, before it
+// has joined). The oldest falls off the end when the list is already full.
+static void portalPushFront(const String &ssid, const String &pw) {
+  for (int i = (portalSavedN < 10 ? portalSavedN : 9); i > 0; i--) {
+    portalSavedSsid[i] = portalSavedSsid[i - 1];
+    portalSavedPw[i] = portalSavedPw[i - 1];
+  }
+  portalSavedSsid[0] = ssid;
+  portalSavedPw[0] = pw;
+  if (portalSavedN < 10) portalSavedN++;
+}
+
 static void portalStartAp() {
   portalActive = true;
   portalRounds = false;
   portalCand = 0;
-  WiFi.mode(WIFI_AP);
+  // AP + STA, not AP alone: the STA side is what scans (a radio pinned to the AP channel
+  // scans unreliably), so the form's list fills while the phone is joining and typing.
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
   dns.start(53, "*", WiFi.softAPIP());
   web.stop();        // the dashboard must not answer while the AP is up
   portalWeb.begin(); // only the form listens: /update and /ota are not even registered here
+  portalScanN = 0;
+  portalScanDone = false;
+  portalScanLeft = PORTAL_MAX_EMPTY_SCANS;
+  WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
   portalStatus = "Phone setup page open";
   drawHome();
   Serial.printf("Setup AP \"%s\" up, form at http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
 }
 
-// Leave the AP and try the saved list again (after a form submit, or WIFI tapped).
+// Leave the AP and try the list again (after a form submit). The network the form named
+// goes to the front and is tried first - no ordering scan, which would demote a hidden
+// network the user just typed. It is saved only once it actually joins (the connect
+// edge), so a mistyped password leaves the saved list untouched.
 static void portalCloseAp() {
   if (!portalActive) return;
   portalActive = false;
@@ -3661,8 +3749,12 @@ static void portalCloseAp() {
   portalResetRadio();
   web.begin();  // the dashboard is back once the AP is down (its handlers persist)
   portalLoadSaved();
-  if (portalSavedN > 1) portalStartSavedScan();
-  else if (portalSavedN) portalBeginRound();
+  if (portalPending) {
+    portalPushFront(portalPendingSsid, portalPendingPw);
+    portalPending = false;
+  }
+  if (portalSavedN) portalBeginRound();
+  else portalStartAp();  // nothing named and nothing saved: back to the form
 }
 
 // The scan results, as JSON rows for the form's <select> (the page polls /wifi/scan).
@@ -3672,7 +3764,7 @@ static void handlePortalScan() {
   j += ",\"networks\":[";
   for (int i = 0; i < portalScanN; i++) {
     if (i) j += ",";
-    j += "\"" + htmlEscape(portalScanSsid[i]) + "\"";
+    j += "\"" + jsonEscape(portalScanSsid[i]) + "\"";
   }
   j += "]}";
   portalWeb.send(200, "application/json", j);
@@ -3680,13 +3772,19 @@ static void handlePortalScan() {
 
 static void handlePortalConnect() {
   String ssid = portalWeb.arg("ssid");
-  String pw = portalWeb.arg("pass");
+  String custom = portalWeb.arg("custom");
+  custom.trim();
+  if (custom.length()) ssid = custom;  // a typed name wins (hidden networks)
   ssid.trim();
   if (!ssid.length()) {
     portalWeb.send(200, "text/html", portalPage("Type a network name."));
     return;
   }
-  portalRemember(ssid, pw);
+  // Not saved yet: the network is queued and tried first; it is written to NVS only once
+  // it actually joins, so one mistyped password can't evict the list that was working.
+  portalPending = true;
+  portalPendingSsid = ssid;
+  portalPendingPw = portalWeb.arg("pass");
   portalWeb.send(200, "text/html", portalPage("Trying " + htmlEscape(ssid) +
                                               "...<br>If it doesn't work, join Honda-OBD-Setup again and try another network."));
   Serial.printf("Portal: joining \"%s\"\n", ssid.c_str());
@@ -3709,12 +3807,18 @@ static const char *PORTAL_HTML =
     "The CYD keeps it and tries to join right away.</p>"
     "<form method='post' action='/wifi/connect'>"
     "<select name='ssid' id='s'><option value=''>scanning...</option></select>"
+    "<input name='custom' id='c' placeholder='...or type the name here (hidden networks)' autocomplete='off'>"
     "<input name='pass' type='password' placeholder='Password (leave empty for an open network)' autocomplete='off'>"
     "<button type='submit'>Connect</button></form>"
     "<script>"
+    "var s=document.getElementById('s'),c=document.getElementById('c');"
+    "c.addEventListener('input',function(){s.value='';});"
+    "s.addEventListener('change',function(){if(s.value)c.value='';});"
     "function poll(){fetch('/wifi/scan').then(r=>r.json()).then(d=>{"
     "if(d.scanning){setTimeout(poll,600);return;}"
-    "var s=document.getElementById('s');s.innerHTML='';"
+    "s.innerHTML='';"
+    "if(!d.networks.length){var o=document.createElement('option');o.value='';"
+    "o.textContent='(no networks found - type the name below)';s.appendChild(o);return;}"
     "d.networks.forEach(n=>{var o=document.createElement('option');o.value=o.textContent=n;s.appendChild(o);});"
     "});}"
     "poll();"
@@ -3791,6 +3895,12 @@ static void homeStartServices() {
   portalWeb.on("/", handlePortalRoot);
   portalWeb.on("/wifi/scan", handlePortalScan);
   portalWeb.on("/wifi/connect", HTTP_POST, handlePortalConnect);
+  // Any other path - the phone's captive-portal probe (generate_204, hotspot-detect), a
+  // stale bookmark - is redirected to the form, so the "sign in to network" popup opens.
+  portalWeb.onNotFound([]() {
+    portalWeb.sendHeader("Location", "http://192.168.4.1/");
+    portalWeb.send(302, "text/html", "");
+  });
   Serial.println("Home mode: web page at http://" HOSTNAME ".local");
 }
 
@@ -3807,6 +3917,7 @@ static void enterHome() {
   portalResetRadio();
   WiFi.setHostname(HOSTNAME);
   homeWifiUp = false;
+  portalNoNetSince = 0;  // the clock starts once a round fails or the link drops
   homeStartServices();
   portalStatus = "Connecting...";
   portalLoadSaved();
@@ -3816,15 +3927,17 @@ static void enterHome() {
 }
 
 static void homeLoop() {
-  // A firmware upload is in flight: ElegantOTA owns the loop, nothing else may run.
-  if (homeOtaRunning) {
-    ElegantOTA.loop();
-    return;
+  // The rollback confirmation on screen: let it lapse back to the home screen.
+  if (rollbackArmed && millis() - rollbackArmAt > 8000) {
+    rollbackArmed = false;
+    drawHome();
   }
   wl_status_t st = WiFi.status();
   if (portalActive) {
     dns.processNextRequest();
     portalWeb.handleClient();
+    // Fill the form's network list while the phone is typing (the scan started with the AP).
+    if (!portalScanDone && !portalScanPending()) portalScanDone = true;
     return;  // the phone is setting up: nothing else runs
   }
   // ---- joined? (the edge that ends a saved-network round)
@@ -3834,6 +3947,8 @@ static void homeLoop() {
       // The round is over: remember what worked and draw home.
       portalRemember(portalSavedSsid[0], portalSavedPw[0]);
       portalRounds = false;
+      portalRoundFailed = false;
+      portalNoNetSince = 0;
       homeWifiUp = true;
       portalStatus = "";
       Serial.println("Home mode: WiFi up, " + WiFi.localIP().toString());
@@ -3851,43 +3966,38 @@ static void homeLoop() {
         portalResetRadio();
         portalNextSaved();
       }
-    } else {
-      // waiting for the ordering scan
-      int found = WiFi.scanComplete();
-      if (found >= 0) {
-        portalScanN = found;
-        for (int i = 0; i < found && i < 16; i++) {
-          portalScanSsid[i] = WiFi.SSID(i);
-          portalScanRssi[i] = WiFi.RSSI(i);
-        }
-        WiFi.scanDelete();
-        portalOrderSaved();
-        portalBeginRound();
-      } else if (found == WIFI_SCAN_FAILED) {
-        // A scan can "succeed" with zero results before the radio has settled; retry a few
-        // times before trusting "no networks here".
-        if (portalScanLeft-- > 0) {
-          WiFi.scanNetworks(true, false, false, PORTAL_SCAN_MS_PER_CHAN);
-        } else {
-          portalOrderSaved();  // can't scan: probe the saved list in order
-          portalBeginRound();
-        }
-      }
+    } else if (!portalScanPending()) {
+      portalOrderSaved();  // the scan is done (or gave up): probe the saved list, strongest first
+      portalBeginRound();
     }
     return;
   }
-  // ---- connected: serve the page, and notice when the link drops
+  // ---- connected: serve the page, and notice when the link drops. The web server keeps
+  // answering during a firmware upload too: ElegantOTA's page receives the update in two
+  // steps (/ota/start, then a separate POST /ota/upload), so handleClient() must not stop
+  // while the upload runs - that is what hung honda.15's updates.
   if (homeWifiUp) {
     web.handleClient();
     ElegantOTA.loop();
-    if (st != WL_CONNECTED) {
+    if (!homeOtaRunning && st != WL_CONNECTED) {
       // The router rebooted or the CYD moved: say so and wait. A tap on WIFI retries.
       homeWifiUp = false;
+      portalNoNetSince = millis();
       portalStatus = "WiFi lost.";
       drawHome();
     }
+  } else {
+    // ---- no WiFi and no round in flight: the no-WiFi clock only runs once a round has
+    // actually failed or the link has dropped - not during the first connect, and never
+    // while the setup AP is up (a tap on VEHICLE is the quick way out).
+    if (!portalNoNetSince) portalNoNetSince = millis();
+    if (millis() - portalNoNetSince > 180000) {
+      // Not at home after all: go back and try the truck again.
+      showMessage("No WiFi here", "Trying the vehicle again...", "", C_WARN);
+      delay(1500);
+      ESP.restart();
+    }
   }
-  // No WiFi and no round: sit tight. VEHICLE goes back to the truck, WIFI retries.
 }
 
 static void homeTap(int x, int y) {
@@ -3896,17 +4006,42 @@ static void homeTap(int x, int y) {
     delay(500);
     ESP.restart();
   } else if (hit(HOME_BTNS[1], x, y) && !portalActive) {
-    // WIFI tapped: tear the connection down and try the saved list again, or open the
-    // setup page straight away when nothing is saved.
+    // WIFI tapped: tear the connection down and try the saved list again - or open the
+    // setup page when nothing is saved, or the last round just failed (a mistyped
+    // password, a router whose password changed): retrying a list that just proved it
+    // cannot join would loop forever and lock the form out.
     homeWifiUp = false;
+    portalNoNetSince = 0;  // the user is here: the no-WiFi clock starts over
     portalRounds = false;
     portalCand = 0;
     WiFi.disconnect(true);
     portalResetRadio();
     portalLoadSaved();
-    if (portalSavedN > 1) portalStartSavedScan();
-    else if (portalSavedN) portalBeginRound();
-    else portalStartAp();
+    if (portalRoundFailed || !portalSavedN) portalStartAp();
+    else if (portalSavedN > 1) portalStartSavedScan();
+    else portalBeginRound();
+  } else if (hit(HOME_BTNS[2], x, y) && !homeOtaRunning) {
+    // PREVIOUS: boot the previous firmware slot - the way back from a bad update when
+    // the WiFi itself is broken and /rollback can't be reached. Two taps: the first
+    // asks, the second acts, so a pocket tap can't roll back.
+    if (rollbackArmed) {
+      rollbackArmed = false;
+      const esp_partition_t *other = portalOtherSlot();
+      if (!other) {
+        showMessage("No previous firmware", "Nothing to roll back to.", "", C_BAD);
+        holdMessage();
+        drawHome();
+      } else {
+        showMessage("Rolling back", "Booting the previous firmware...", "", C_WARN);
+        delay(600);
+        esp_ota_set_boot_partition(other);
+        ESP.restart();
+      }
+    } else {
+      rollbackArmed = true;
+      rollbackArmAt = millis();
+      showMessage("Roll back?", "Tap PREVIOUS again to boot the", "previous firmware slot.", C_WARN);
+    }
   }
 }
 
@@ -4021,6 +4156,7 @@ void setup() {
   ledcAttachPin(BL_PIN, BL_CHANNEL);
 
   prefs.begin("cydobd", false);
+  portalPrefs.begin("wifiprov", false);  // the picker's namespace: where saved networks live
   prefs.remove("dim");  // old night-brightness setting (removed in 0.5.6)
   invertColours = prefs.getBool("inv", false);
   flipped = prefs.getBool("flip", false);
