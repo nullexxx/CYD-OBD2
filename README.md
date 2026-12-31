@@ -5,11 +5,12 @@ Element SC (5-speed manual)** and a **2009 Honda Accord (automatic)**. OBD-II ga
 2.8" "Cheap Yellow Display" (ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter. It reads the VIN and
 sets itself up for the car it is plugged into.
 
-> **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects, reads live
-> values (~13 readings/s), reads the VIN and identifies the car from it, learns the engine's CAN address, and the
-> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.20)
-> are new and only tested in the simulator so far. Driving features (gauge accuracy, trip, range), code read/clear and
-> the Accord are so far only tested in the simulator (`test/sim`).
+> **Status (v0.5.8-honda.20):** in use in a real 2007 Element (CAN 29 bit, 500k) on a `cyd2usb` board, with cheap
+> ELM327 clones. Confirmed there: setup by itself from the VIN, live values (~12 readings/s), gear, MPG, range,
+> readiness monitors, a code read with no codes stored, and home WiFi with the web page.
+> Not confirmed on hardware yet: the Accord, reading and clearing actual trouble codes, the phone setup hotspot, and
+> firmware update over WiFi and rollback in this version. Those are tested in the simulator (`test/sim`) as far as it
+> can.
 
 | | |
 |---|---|
@@ -68,6 +69,10 @@ sets itself up for the car it is plugged into.
 Other vehicles still work: they get CYD-OBD2's own profiles.
 
 ## Install
+
+There are no release downloads yet. The files for all four boards are attached to each successful run on the repo's
+**Actions** tab, under *Artifacts* (`firmware-<build>`; needs a GitHub login, kept for about 90 days). Or build it
+yourself, see [Build / flash](#build--flash).
 
 Use the `*-factory.bin` for your board with the [ESP web flasher](https://espressif.github.io/esptool-js/) (Chrome or
 Edge): Connect, set the flash address to `0x0`, choose the file, Program, then press the board's reset button.
@@ -158,7 +163,7 @@ Bring the CYD into the house to read its saved code history on your phone or com
   dongle-connected — it only comes up in home mode.
 - **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
-- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload `Honda-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept. An interrupted upload leaves the old firmware installed; you can try again right away (if the screen has frozen, power-cycle the CYD first). **Previous firmware** on the web page (`/rollback`) — or the home screen's **PREVIOUS** button, which asks ROLL BACK / CANCEL — boots the other OTA slot, so a bad update can be undone from a phone, or from the screen itself when the WiFi is the broken part. The web pages are not offered while the setup hotspot is up; the on-screen **PREVIOUS** button still is.
+- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload the `Honda-OBD-<build>-firmware.bin` for your board (see [Install](#install); the app only, not a `*-factory.bin`). Settings and history are kept. An interrupted upload leaves the old firmware installed; you can try again right away (if the screen has frozen, power-cycle the CYD first). **Previous firmware** on the web page (`/rollback`) — or the home screen's **PREVIOUS** button, which asks ROLL BACK / CANCEL — boots the other OTA slot, so a bad update can be undone from a phone, or from the screen itself when the WiFi is the broken part. The web pages are not offered while the setup hotspot is up; the on-screen **PREVIOUS** button still is.
 - **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If WiFi never joins, the home
   screen waits and **WIFI** opens the setup page; after 3 minutes with no WiFi, no tap and no phone on the setup page, the CYD
   restarts into vehicle mode on its own and tries the vehicle again.
@@ -184,7 +189,11 @@ PlatformIO (`platform = espressif32@6.10.0`, Arduino-ESP32 2.0.17, `partitions.c
 pio run -e cyd -t upload
 ```
 
-Prebuilt `cyd` binaries are in `bin/`. On Windows, `.\flash.ps1` finds the CH340 port and flashes them with esptool.
+Use your own build name from the [table](#install) instead of `cyd`, for example `pio run -e cyd2usb -t upload`.
+Uploading this way keeps the saved settings and code history.
+
+The prebuilt files in `bin/` are for the **`cyd` display only**. On Windows, `.\flash.ps1` finds the CH340 port and
+flashes them with esptool. Don't use either on a `cyd2usb`, `cyd2b` or `cyd35` board.
 
 Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, ElegantOTA (pinned by commit). The WiFi setup
 portal is built in — no extra libraries. Trouble codes are parsed by this
@@ -193,3 +202,6 @@ project rather than by ELMduino, because ELMduino's parser assumes the CAN reply
 ## Power
 
 Plug the CYD into a USB socket or 12V USB adapter in the vehicle. Don't wire it to the OBD port's 12V pin without a proper automotive buck converter.
+
+Many cars cut that socket's power while the engine cranks and shortly after the key is turned off. The CYD then
+switches off and starts again by itself when the power is back. That is normal.
