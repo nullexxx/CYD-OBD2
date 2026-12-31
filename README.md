@@ -7,7 +7,7 @@ sets itself up for the car it is plugged into.
 
 > **Status:** first run in the real Element on 2026-12-29 (CAN 29 bit, ELM327 "v2.1" clone): connects, reads live
 > values (~13 readings/s), reads the VIN and identifies the car from it, learns the engine's CAN address, and the
-> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.19)
+> by-hand long-reply read works (engine running). The phone setup portal and firmware rollback (v0.5.8-honda.20)
 > are new and only tested in the simulator so far. Driving features (gauge accuracy, trip, range), code read/clear and
 > the Accord are so far only tested in the simulator (`test/sim`).
 
@@ -41,7 +41,8 @@ sets itself up for the car it is plugged into.
   enter the MPG you got. The correction is saved and applied to both tiles. Hondas also get a **range estimate** (fuel
   level × trip MPG, rounded to 10 mi) under the fuel tile.
 - **Codes that set mid-drive:** the monitor status (check-engine light + stored-code count) is re-checked about once a
-  minute while driving; the CODES tab tints red when the light comes on or a new code appears, without a re-read.
+  minute while driving; the CODES tab tints red when the light comes on or a new code appears.
+  Opening the tab then reads the codes again.
 - **Transmission fluid temperature** on the Accord (experimental: Honda Mode 22 PID 2201, worked out by owners of other
   Hondas of that age). Read-only.
 - **READY tab:** emissions readiness monitors, plus miles and warm-ups since the codes were cleared. The verdict
@@ -104,7 +105,7 @@ OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chev
 | 2006 Hummer H3 | SAE J1850 VPW (slow, 10.4 kbit/s) | Inline 5: bank 1 only |
 | 2011 Silverado | CAN 11-bit 500k | V8: bank 1 + 2 trims, transmission temp (experimental) |
 
-**Auto-detect:** after connecting, the CYD reads the VIN (Mode 09). `5GT…` is the Hummer, and a GM truck VIN (`1GC`/`1GT`/`2GC`/`3GC`…) on CAN is the Silverado. If the VIN can't be read, J1850 VPW means the H3 and CAN 11-bit means the Silverado. Anything else gets a generic profile. The ELM327 auto-detects the protocol, so other vehicles work too.
+**Auto-detect:** after connecting, the CYD reads the VIN (Mode 09). `5GT…` is the Hummer, and a GM truck VIN (`1GC`/`1GT`/`2GC`/`3GC`…) on CAN is the Silverado. If the VIN can't be read, J1850 VPW means the H3; anything else this fork takes for the Element (the older of the two Hondas) and asks once which car it is (see above). The ELM327 auto-detects the protocol, so other vehicles work too.
 
 > Only the original ESP32 has Bluetooth Classic. ESP32-S3 / C3 boards (e.g. the Freenove 4") cannot connect to a Classic ELM327. They would need a BLE or WiFi adapter.
 
@@ -124,7 +125,8 @@ Photos from the 2006 Hummer H3 (engine idling, one stored misfire code):
 |---|---|
 | **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. The screen is always at full brightness. |
 | **MORE** | Bank 2 fuel trims (V8 only; "n/a" on the H3), transmission temp °F (GM CAN trucks: Mode 22 PID 1940 from the TCM at 7E2, **experimental**), timing advance, MAF g/s, manifold pressure kPa, fuel level %. These are only polled while this page is open. |
-| **CODES** | Codes are read automatically each time the CYD connects, and again with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on, and the CYD refuses while the car is moving. |
+| **CODES** | Codes are read automatically each time the CYD connects, when you open the tab after they changed, and with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on, and the CYD refuses while the car is moving. |
+| **READY** | Emissions readiness monitors: which are ready and which are not, the check-engine-light status, and miles / warm-ups since the codes were cleared. The verdict follows the federal rule for 2001 and newer cars (at most one monitor not ready); your state may be stricter. **REFRESH** re-reads. |
 | **LINK** | Detected vehicle and VIN, adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |
 
 **What the vehicle supports:** after connecting, the CYD asks the engine computer which live values it reports (Mode 01 PIDs 00/20/40). Anything it doesn't report shows **n/a** instead of a bogus number and isn't polled.

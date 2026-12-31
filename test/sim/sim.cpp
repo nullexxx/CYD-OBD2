@@ -69,6 +69,14 @@ static bool simRestarted = false;
 void simDoRestart() { simRestarted = true; SerialBT.addrSet = false; }
 
 // ------------------------------------------------------------------ the simulated car
+// Injection (probe-proven): P_n one-shot replies to P_cmd; realDpn makes the adapter
+// behave like a real one - ATDPN only names a protocol once the car has answered on the
+// bus (else "A0"), and a key-off car answers "CAN ERROR" (canErr) or nothing (else).
+// dpnA0: a clone that answers "A0" to ATDPN however the bus behaves.
+static bool realDpn = false, canErr = false, protoFound = false, dpnA0 = false;
+static std::string P_cmd, P_rep;
+static int P_n = 0;
+static bool simEcho = false;  // the adapter repeats every command, whatever ATE0 says
 struct Car {
   std::string vin = "5J6YH18907L000000";  // made-up serial number
   char proto = '7';  // the 2007 Element is a 29-bit CAN car (per the OBDb captures)
@@ -90,6 +98,12 @@ struct Car {
   bool storedBusy = false;      // only 03 answered with 7F0378
   bool pendingBusy = false;     // only 07 answered with 7F0778
   bool allNoData = false;       // the car went silent (key just off)
+  bool garble = false;          // Mode 01 answered with a valid-looking reply that is not for our query
+  bool no142 = false;           // only PID 0142: the car answers NO DATA to it and everything else
+  bool garble142 = false;       // only PID 0142: answered with a valid-looking reply that is not for our query
+  bool atrvNoData = false;      // the adapter answers NO DATA to ATRV as well
+  bool atrvBlank = false;       // ATRV answered successfully with nothing in it
+  bool ffSparse = false;        // freeze frame: only the DTC answered, none of the field PIDs
   bool twiceStored = false;     // two modules store the same P0420
   bool pendingDead = false;     // 07 fails outright
   bool respPending = false;     // 03/07 answered with 7F0778 (response pending) instead of data
@@ -198,11 +212,26 @@ static std::string rawCan(const std::string &c) {
   return b + r.substr(0, 12) + "\r";
 }
 static std::string elm327(std::string c) {
+  if (P_n > 0 && c == P_cmd) { P_n--; return P_rep; }
+  if (realDpn) {
+    if (c == "ATZ" || c == "ATD" || c.rfind("ATSP", 0) == 0) protoFound = false;
+    if (c.rfind("ATTP", 0) == 0) protoFound = true;
+    if (c.rfind("AT", 0) != 0) {
+      if (car.keyOn) protoFound = true;
+      else return protoFound && canErr ? "CAN ERROR\r" : "UNABLE TO CONNECT\r";
+    }
+  }
   if (c == "ATZ") { car.pinned = 0; return "ELM327 v1.5\r"; }
   if (c == "ATI") return "ELM327 v1.5\r";
-  if (c == "ATRV") { char b[12]; snprintf(b, 12, "%.1fV\r", car.engineOn ? car.adapterV : 12.4f); return b; }
+  if (c == "ATRV") {
+    if (car.atrvNoData) return "NO DATA\r";
+    if (car.atrvBlank) return "";  // a successful answer with nothing in it
+    char b[12]; snprintf(b, 12, "%.1fV\r", car.engineOn ? car.adapterV : 12.4f); return b;
+  }
   if (c == "ATDPN" && car.wrongDpn > 0) { car.wrongDpn--; return "A3\r"; }
   if (c == "ATCAF0" || c == "ATCAF1") { car.caf = c.back() == '1'; return "OK\r"; }
+  if (dpnA0 && c == "ATDPN") return "A0\r";  // the clone never names a protocol
+  if (realDpn && c == "ATDPN" && !protoFound) return "A0\r";
   if (c == "ATDPN") return std::string("A") + (car.pinned ? car.pinned : car.proto) + "\r";
   if (c.rfind("ATSH", 0) == 0) { car.header = c.substr(4); return "OK\r"; }
   if (c == "ATH1") { car.showHeaders = !car.ignoreAth1; return "OK\r"; }
@@ -226,6 +255,9 @@ static std::string elm327(std::string c) {
   // clone that never really switched answers UNABLE TO CONNECT (pollStep reads that as key-off).
   if (car.pinned && car.pinned != car.proto) return car.pinUnable ? "UNABLE TO CONNECT\r" : "NO DATA\r";
   int svc = strtol(c.substr(0, 2).c_str(), nullptr, 16);
+  if (car.garble && svc == 0x01) return "41EE0000\r";  // a reply that answers no query we sent
+  if (car.no142 && svc == 0x01 && c.size() >= 4 && c.substr(2, 2) == "42") return "NO DATA\r";
+  if (car.garble142 && svc == 0x01 && c.size() >= 4 && c.substr(2, 2) == "42") return "41EE0000\r";
   if (c == "222201") {  // Honda ATF: 29-bit cars want the transmission computer's own address
     if (!car.atfC || (car.proto == '7') != (car.header == "DA1DF1") && car.header != "7E1") return "NO DATA\r";
     std::string h = hex({0x62, 0x22, 0x01});
@@ -250,6 +282,7 @@ static std::string elm327(std::string c) {
   if (svc == 0x02) {
     int p = strtol(c.substr(2, 2).c_str(), nullptr, 16);
     if (!car.ff) return "NO DATA\r";
+    if (car.ffSparse && p != 2) return "NO DATA\r";  // the frame exists, only its DTC is answered
     std::string d = p == 2 ? hex({car.ff >> 8, car.ff}) : pid(p);
     return d.empty() ? "NO DATA\r" : isoTp(hex({0x42, p, 0}) + d);
   }
@@ -283,6 +316,7 @@ size_t BluetoothSerial::write(uint8_t c) {
   if (cmd.empty()) return 1;
   if (car.silent) { cmd.clear(); return 1; }  // link up, adapter deaf: no reply at all
   std::string r = elm327(cmd);
+  if (simEcho) r = cmd + "\r" + r;
   // ATH1: the adapter prints the CAN id of each message it passes on, so the firmware can
   // learn which physical address the engine answers on (the Element's is 0E, not the
   // usual 0x10 guess).
@@ -377,6 +411,9 @@ static void check(bool ok, const std::string &what) { ::printf("%s  %s\n", ok ? 
 static void run(uint32_t ms) { uint32_t t = millis(); while (millis() - t < ms) loop(); }
 static bool sees(const char *s) { for (auto &t : tft.texts) if (t.find(s) != t.npos) return true; return false; }
 static bool asked(const char *c) { for (auto &l : car.log) if (l.rfind(c, 0) == 0) return true; return false; }
+// How many commands of this prefix were sent: lets a test wait for an exact number of
+// queries (e.g. three "0142" misses) instead of guessing a run() window.
+static size_t countCmd(const char *c) { size_t n = 0; for (auto &l : car.log) if (l.rfind(c, 0) == 0) n++; return n; }
 // The gear on the screen, read back from the last text drawn in the box's position.
 // The digit can be cyan, amber or red (shift hint near the redline): try all three.
 // The box border takes the digit's colour too (the shift hint also colours the border when
@@ -422,6 +459,35 @@ static void boot() {
   setup();
   car.log.clear();
   run(40000);
+}
+// Back to a known car for the next test: the car, the injection and the saved state.
+static void freshCar() {
+  Preferences::store().clear();
+  prefs.begin("cydobd", false);
+  float aff[6] = {0.1f, 0, 0, 0, 0.1f, 0};
+  prefs.putBytes("aff", aff, 24);  // touch is calibrated: no 1.5 s hold at power-up
+  uint8_t mac[6] = {0, 0x1D, 0xA5, 1, 2, 3};
+  prefs.putBytes("mac", mac, 6);
+  prefs.putString("name", "OBDII");
+  Car k;
+  car = k;
+  realDpn = canErr = false;
+  protoFound = false;
+  dpnA0 = false;
+  simEcho = false;
+  P_cmd.clear();
+  P_rep.clear();
+  P_n = 0;
+  histCount = 0;
+  dtcCount = 0;
+  currentDrive = 0;  // a power cycle starts the statics over: the drive counter waits for NVS
+  tripCarLoaded = "";
+  trip = Trip();
+  codeAlert = 0;
+  monMil = 0;
+  lastCodeCount = 0;
+  adapterMac2[0] = 0;
+  haveAdapter2 = false;
 }
 // Wipe the saved-network list out of the picker's NVS namespace ("wifiprov").
 static void portalNvsClear() {
@@ -883,7 +949,7 @@ int main() {
   car.respPending = true; car.stored.clear(); boot(); tab(PG_CODES);  // stored empty: the MIL count stays 0
   bool gone78 = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) gone78 = true;
-  check(!gone78 && sees("Stored codes not read. Try engine running."),
+  check(!gone78 && sees("Stored codes not fully read. Try engine on."),
         "a 7F0778 reply marks nothing gone, and the cut-short note says so");
   // the stored list alone unreadable, and the 0101 count too: nothing left to compare with
   car.respPending = false; car.stored = {0x0420}; prefs.remove("hist"); boot();
@@ -891,7 +957,7 @@ int main() {
   bool goneBusy = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) goneBusy = true;
   check(dtcCount == 0 && !sees("No trouble codes"), "an unreadable stored list is never shown as \"No trouble codes\"");
-  check(histCount == 1 && !goneBusy && sees("Stored codes not read. Try engine running."),
+  check(histCount == 1 && !goneBusy && sees("Stored codes not fully read. Try engine on."),
         "an unreadable stored list marks nothing gone, even without the code count");
   car.storedBusy = false; car.badMon = false; prefs.remove("hist");
   // the key goes off just before READ: every request comes back NO DATA
@@ -900,7 +966,7 @@ int main() {
   bool goneOff = false;
   for (int i = 0; i < histCount; i++) if (hist[i].flags & HF_GONE) goneOff = true;
   check(histCount == 1 && !goneOff, "a car that went silent marks no saved code gone");
-  check(!sees("No trouble codes") && sees("Stored codes not read. Try engine running."),
+  check(!sees("No trouble codes") && sees("Stored codes not fully read. Try engine on."),
         "a car that went silent is never shown as \"No trouble codes\"");
   car.allNoData = false; car.twiceStored = true;
   tft.texts.clear(); readCodes();
@@ -1326,6 +1392,1035 @@ int main() {
   rollbackArmed = true; rollbackArmAt = millis();
   run(9000);
   check(!rollbackArmed, "an unanswered rollback question lapses back to the home screen");
+
+  // ---- item A: a setup that ran without the vehicle (probe scenarios A / B / B2 / O)
+  // (a) Element, key off at power-up, on again: right car, P0420 (not the guessed P0104),
+  // one drive. (b) the same with the Accord's VIN: the Accord, not "by default".
+  {
+    freshCar();
+    realDpn = true;
+    car.vin = "1HGCP26709A000000";
+    car.spec = &SPEC_ACCORD_EX;
+    car.engAt = 0x11;
+    car.ecuV = 14.3;
+    car.stored = {0x0420};
+    car.keyOn = false;
+    drive(4, 45, 13);
+    boot();
+    check(protoText == "Unknown" && initIncomplete && dtcCount == 0 && histCount == 0 && currentDrive == 0,
+          "key off at power-up: nothing recorded, no protocol, setup left incomplete (A)");
+    car.keyOn = true;
+    run(120000);
+    check(String(profile->name) == "Honda Accord" && vin == "1HGCP26709A000000" && detectedBy == "VIN" &&
+          currentDrive == 1 && dtcCount == 1 && strcmp(dtcs[0].code, "P0420") == 0,
+          "key on: the Accord by VIN, P0420 shown and stored, one drive (A)");
+    check(histCount == 1 && strcmp(hist[0].code, "P0420") == 0 && strcmp(hist[0].veh, "9A000000") == 0 &&
+          hist[0].firstDrive == 1 && hist[0].lastDrive == 1 && hist[0].drives == 1,
+          "the code is on record under the VIN, drive 1 (A)");
+    check(pids[P_RPM].valid && gearShown() == 4, "gauges live on the right profile (A)");
+  }
+  // (a2) The same, but the car is an Element: a default pick would look right anyway, so
+  // this checks it was found by its VIN - and that the history lands under the VIN's tag.
+  {
+    freshCar();
+    realDpn = true;
+    car.vin = "5J6YH18907L000000";
+    car.spec = &SPEC_ELEMENT;
+    car.engAt = 0x0E;
+    car.ecuV = 14.3;
+    car.stored = {0x0420};
+    car.keyOn = false;
+    drive(4, 45, 13);
+    boot();
+    check(protoText == "Unknown" && initIncomplete && dtcCount == 0 && histCount == 0 && currentDrive == 0,
+          "Element, key off at power-up: nothing recorded, setup left incomplete (A)");
+    car.keyOn = true;
+    run(120000);
+    check(String(detectedBy) == "VIN" && String(profile->name) == "Honda Element" &&
+          vin == "5J6YH18907L000000" && currentDrive == 1 && dtcCount == 1 &&
+          strcmp(dtcs[0].code, "P0420") == 0 && strcmp(dtcs[0].code, "P0104") != 0,
+          "key on: the Element by VIN, not by default, P0420 shown and no P0104 (A)");
+    check(histCount == 1 && strcmp(hist[0].code, "P0420") == 0 && strcmp(hist[0].veh, "7L000000") == 0 &&
+          hist[0].firstDrive == 1 && hist[0].lastDrive == 1 && hist[0].drives == 1,
+          "the code is on record under the Element's VIN, drive 1 (A)");
+    check(pids[P_RPM].valid && gearShown() == 4, "gauges live on the Element profile (A)");
+  }
+  // (c) CAN ERROR while the key goes off mid-session, then on: recovers, codes intact.
+  {
+    freshCar();
+    realDpn = canErr = true;
+    car.ecuV = 14.3;
+    car.stored = {0x0420, 0x0301};
+    drive(3, 38, 11);
+    boot();
+    check(dtcCount == 2 && currentDrive == 1, "driving: two codes read (A)");
+    car.keyOn = false;
+    run(60000);
+    check(protoText == "Unknown" && !vin.length(), "key off: the adapter says CAN ERROR, setup incomplete (A)");
+    car.keyOn = true;
+    run(120000);
+    check(String(profile->name) == "Honda Element" && vin == "5J6YH18907L000000" && dtcCount == 2 &&
+          currentDrive == 1 && histCount == 2,
+          "key on: recovers, both codes still read, still one drive (A)");
+  }
+  // (d) the car silent the whole power-up: no drive counted, no trip or history written.
+  {
+    freshCar();
+    car.allNoData = true;
+    car.stored = {0x0420};
+    drive(3, 38, 11);
+    boot();
+    check(currentDrive == 0 && histCount == 0 && trip.miles == 0 && trip.gallons == 0 &&
+          prefs.getUShort("dv_7L000000", 0) == 0 && prefs.getBytesLength("hist") == 0,
+          "a silent car: no drive counted, nothing written (A)");
+  }
+  // (e) an adapter that always answers A0: at most 3 re-setups, no code recorded, the note
+  // shown - and still there after a READ tap.
+  {
+    freshCar();
+    dpnA0 = true;
+    car.ecuV = 14.3;
+    car.stored = {0x0420};
+    drive(3, 38, 11);
+    boot();
+    // The readings get through, so the setup is redone - up to the cap, then the note.
+    // (codesError is set only by the give-up branch or a refused readCodes: wait for it.)
+    uint32_t t0 = millis();
+    while (!codesError && millis() - t0 < 200000) loop();
+    uint8_t retries = initRetries;
+    run(10000);
+    check(!initIncomplete && retries == INIT_MAX_RETRIES, "always-A0: re-setup stops at the cap of 3 (A)");
+    check(dtcCount == 0 && histCount == 0 && !asked("03") && !asked("04"),
+          "always-A0: no code read or recorded, no 03/04 sent (A)");
+    tab(PG_CODES);
+    run(1000);
+    check(codesError && sees("Protocol unknown. Tap RECONNECT on LINK."),
+          "always-A0: the CODES page says why (A)");
+    tft.texts.clear();
+    tap(B3[0].x + 50, B3[0].y + 18);  // READ
+    run(2000);
+    check(dtcCount == 0 && !histCount && !asked("03") && !asked("04") &&
+          sees("Protocol unknown. Tap RECONNECT on LINK."),
+          "READ after the cap of 3: refused with the same note (A)");
+  }
+  // (f) READ and CLEAR tapped while incomplete send neither 03 nor 04: the car never gets
+  // a reading through, so the setup stays incomplete and the taps only set up again.
+  {
+    freshCar();
+    dpnA0 = true;
+    car.allNoData = true;
+    car.stored = {0x0420};
+    drive(3, 38, 11);
+    boot();
+    car.log.clear();
+    tab(PG_CODES);
+    tap(B3[0].x + 50, B3[0].y + 18);  // READ
+    run(1500);
+    tap(B3[2].x + 50, B3[2].y + 18);  // CLEAR
+    run(1500);
+    check(initIncomplete && !asked("03") && !asked("04"), "READ and CLEAR while incomplete send no 03/04 (A)");
+    check(dtcCount == 0 && histCount == 0, "and nothing is recorded (A)");
+    // The taps set the setup up again: the page still asks for a read, it does not show the
+    // refusal a finished-but-unknown setup gets (that note belongs to the retry cap, (e)).
+    check(!codesError && !codesRead && sees("Tap READ to check the vehicle"),
+          "and the page offers to set up again, not the refusal (A)");
+  }
+  // (g) the previous session's code list is gone while incomplete: the page says
+  // "Tap READ", not the old list.
+  {
+    freshCar();
+    realDpn = true;
+    car.stored = {0x0420};
+    drive(3, 38, 11);
+    boot();
+    check(dtcCount == 1, "first power-up: the code is read (A)");
+    car.allNoData = true;  // the next power-up the car says nothing
+    boot();
+    check(initIncomplete && dtcCount == 0 && !codesRead && milState < 0 && codeAlert == 0 && !codesStale,
+          "the list from the last session is cleared while incomplete (A)");
+    tab(PG_CODES);
+    check(sees("Tap READ to check the vehicle"), "the CODES page asks for a read, not the old list (A)");
+  }
+
+  // ---- honda.20: the battery voltage source (PID 42 "0142" from the car, or the
+  // adapter's ATRV) and the misses that move between them. A miss counts towards the
+  // fallback only when another PID answered since the previous 0142 miss; misses with
+  // the whole car silent go to their own counter and only blank the value.
+  // (1) one NO DATA to 0142 while the car answers: the source does not move.
+  {
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(3, 60, 20);
+    boot();
+    check(ecuVolts && pids[P_VOLT].valid, "boot: the voltage comes from the car (O)");
+    car.no142 = true;
+    size_t c = countCmd("0142");
+    uint32_t t0 = millis();
+    while (countCmd("0142") < c + 1 && millis() - t0 < 20000) loop();  // one miss
+    car.no142 = false;  // the car answers again right after that one miss
+    run(4000);
+    check(ecuVolts && ecuVoltMisses == 0 && pids[P_VOLT].valid && fabsf(pids[P_VOLT].value - car.ecuV) < 0.1f,
+          "one NO DATA to 0142 while the car answers: ecuVolts stands, the value unchanged (O)");
+  }
+  // (2) three in a row: the source falls back to the adapter's reading.
+  {
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(3, 60, 20);
+    boot();
+    car.no142 = true;
+    size_t c = countCmd("0142");
+    uint32_t t0 = millis();
+    while (ecuVolts && millis() - t0 < 30000) loop();
+    check(!ecuVolts && countCmd("0142") >= c + 3,
+          "three 0142 misses in a row while the car answers: the source falls back (O)");
+    run(3000);
+    check(pids[P_VOLT].valid && fabsf(pids[P_VOLT].value - car.adapterV) < 0.2f,
+          "after the fallback the value is the adapter's (O)");
+  }
+  // (3) miss, miss, good, miss, miss: the good reading resets the count.
+  {
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(3, 60, 20);
+    boot();
+    size_t c = countCmd("0142");
+    car.no142 = true;
+    uint32_t t0 = millis();
+    while (countCmd("0142") < c + 2 && millis() - t0 < 30000) loop();  // two misses
+    check(ecuVolts, "two misses in a row: still the car's voltage (O)");
+    car.no142 = false;
+    t0 = millis();
+    while (countCmd("0142") < c + 3 && millis() - t0 < 20000) loop();  // the good reading
+    run(1500);
+    check(ecuVoltMisses == 0, "the good reading resets the count (O)");
+    car.no142 = true;
+    t0 = millis();
+    while (countCmd("0142") < c + 5 && millis() - t0 < 30000) loop();  // two more misses
+    check(ecuVolts && pids[P_VOLT].valid,
+          "miss, miss, good, miss, miss: ecuVolts still true (O)");
+  }
+  // (4) ecuV 11.0 with the adapter at 14.1, engine running, one miss, then normal:
+  // the charging alert still comes (it only works with ecuVolts).
+  {
+    freshCar();
+    car.ecuV = 11.0f;
+    car.adapterV = 14.1f;
+    drive(3, 60, 20);
+    boot();
+    check(ecuVolts && pids[P_VOLT].valid && pids[P_VOLT].value < 11.8f,
+          "boot: 11.0 V from the car with the engine running (O)");
+    car.no142 = true;
+    size_t c = countCmd("0142");
+    uint32_t t0 = millis();
+    while (countCmd("0142") < c + 1 && millis() - t0 < 20000) loop();  // one miss
+    car.no142 = false;
+    run(16000);  // 15 s of sustained low voltage from here
+    check(ecuVolts && (alertState & 2),
+          "one miss at 11.0 V running: the charging alert still comes (O)");
+  }
+  // (5) three garbled 0142 replies: a garbled answer counts like a miss.
+  {
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(3, 60, 20);
+    boot();
+    car.garble142 = true;
+    size_t c = countCmd("0142");
+    uint32_t t0 = millis();
+    while (ecuVolts && millis() - t0 < 30000) loop();
+    check(!ecuVolts && countCmd("0142") >= c + 3,
+          "three garbled 0142 replies: the source falls back (O)");
+    run(3000);
+    check(pids[P_VOLT].valid && fabsf(pids[P_VOLT].value - car.adapterV) < 0.2f,
+          "after the garbled fallback the value is the adapter's (O)");
+  }
+  // (6) fix d: the whole car silent after a normal boot. Three misses blank the value
+  // (the tile draws "--") but ecuVolts stands; the ECU voltage is back within ~5 s of
+  // the car answering again.
+  {
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(3, 60, 20);
+    boot();
+    check(ecuVolts && pids[P_VOLT].valid, "boot: the voltage comes from the car (O)");
+    car.allNoData = true;  // the car went silent (key off): everything comes back NO DATA
+    uint32_t t0 = millis();
+    while (pids[P_VOLT].valid && millis() - t0 < 30000) loop();
+    run(1500);  // let the gauges redraw the blanked tile
+    check(ecuVolts && !pids[P_VOLT].valid && sees("--"),
+          "a silent car: three misses blank the tile, ecuVolts stands (O)");
+    car.allNoData = false;  // the car wakes
+    t0 = millis();
+    while (!pids[P_VOLT].valid && millis() - t0 < 10000) loop();
+    check(ecuVolts && pids[P_VOLT].valid && fabsf(pids[P_VOLT].value - car.ecuV) < 0.1f && millis() - t0 < 5000,
+          "the car answers again: the ECU voltage is back within 5 s (O)");
+  }
+  // (7) fix e: misses with the key off say nothing about the car's reading. The car goes
+  // silent (key off) long enough to age lastEcuOk past the 3 s the wake block looks for,
+  // then answers again - but skips 0142 twice. The wake block resets both miss counters,
+  // so the key-off misses do not carry over: two post-wake misses stay under the three
+  // that fall back to the adapter's reading.
+  {
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(3, 60, 20);
+    boot();
+    // Key off: everything but AT comes back UNABLE TO CONNECT, which fails no PID and
+    // counts no miss - it only ages lastEcuOk.
+    car.keyOn = false;
+    run(6000);
+    // The key is back on but the car says nothing (NO DATA to everything): the PIDs fail
+    // with a stale lastEcuOk and retry in 3 s, and the 0142 misses are silent while
+    // lastEcuOk stands still. Wait for two of them - the first may still count as real.
+    car.keyOn = true;
+    car.allNoData = true;
+    uint32_t t0 = millis();
+    while (voltSilentMisses < 2 && millis() - t0 < 20000) loop();
+    // The silent phase counted as designed: at most one real miss (the one before
+    // lastEcuOk aged) and at least two silent ones - no fallback yet, nothing blanked
+    // over the line.
+    check(ecuVolts && ecuVoltMisses < 3 && voltSilentMisses >= 2,
+          "the key-off misses count as silent: no fallback before the wake (O)");
+    // The car answers again but skips 0142: the 3 s retries expire, the queries go out
+    // and the wake block runs on the first non-P_VOLT answer with lastEcuOk older than 3 s.
+    car.allNoData = false;
+    car.no142 = true;
+    uint32_t prev = lastEcuOk;
+    t0 = millis();
+    while (lastEcuOk == prev && millis() - t0 < 30000) loop();
+    // Two 0142 misses after the wake. With the counters reset at the wake they stay at
+    // two; a key-off miss carried over would make this the third and fall back.
+    size_t cw = countCmd("0142");
+    t0 = millis();
+    while (countCmd("0142") < cw + 2 && millis() - t0 < 30000) loop();
+    // Let 0142 answer again so the reading is valid at the check.
+    car.no142 = false;
+    run(2000);
+    check(ecuVolts && ecuVoltMisses < 3 && pids[P_VOLT].valid,
+          "the wake clears the key-off misses: two skipped 0142s keep the ECU voltage (O)");
+  }
+  // ---- (F2) codes saved before the VIN could be read (histAdoptNoVin): the no-VIN drives
+  // are offset onto the VIN's counter (base = what the VIN already had), the same code under
+  // both tags becomes one entry, and the drive dates move with the same offset.
+  {
+    freshCar();
+    vin = car.vin.c_str();
+    profile = &PROF_ELEMENT;
+    vehTag = vin.substring(9);
+    String et = String(profile->id);  // "ELEM": where the no-VIN codes are filed
+    prefs.putUShort(("dv_" + vehTag).c_str(), 4);  // base: the VIN's counter before the move
+    prefs.putUShort(("dv_" + et).c_str(), 2);
+    histCount = 1;
+    memset(&hist[0], 0, sizeof(hist[0]));
+    strlcpy(hist[0].code, "P0420", 6);
+    strlcpy(hist[0].veh, et.c_str(), 9);
+    hist[0].firstDrive = 1; hist[0].lastDrive = 2; hist[0].drives = 2;
+    hist[0].flags = HF_CLEARED; hist[0].clearedDrive = 2;
+    histAdoptNoVin();
+    check(histCount == 1 && strcmp(hist[0].veh, vehTag.c_str()) == 0 &&
+          hist[0].firstDrive == 5 && hist[0].lastDrive == 6 && hist[0].clearedDrive == 6 &&
+          hist[0].drives == 2 && hist[0].flags == HF_CLEARED,
+          "a moved entry without a clash: first, last and cleared drives all + base (F2)");
+    check(prefs.getUShort(("dv_" + vehTag).c_str(), 0) == 6 &&
+          prefs.getBytesLength(("dv_" + et).c_str()) == 0 &&
+          prefs.getBytesLength(("vn_" + et).c_str()) == 0,
+          "dv_<VIN> = base + n and the no-VIN dv_/vn_ keys are gone (F2)");
+  }
+  {
+    freshCar();
+    vin = car.vin.c_str();
+    profile = &PROF_ELEMENT;
+    vehTag = vin.substring(9);
+    String et = String(profile->id);
+    prefs.putUShort(("dv_" + vehTag).c_str(), 5);  // base = 5: the VIN's own counter
+    prefs.putUShort(("dv_" + et).c_str(), 3);
+    histCount = 2;
+    memset(&hist[0], 0, sizeof(hist[0]));
+    memset(&hist[1], 0, sizeof(hist[1]));
+    strlcpy(hist[0].code, "P0420", 6);  // the no-VIN sighting: cleared with the CYD
+    strlcpy(hist[0].veh, et.c_str(), 9);
+    hist[0].firstDrive = 2; hist[0].lastDrive = 3; hist[0].drives = 2;
+    hist[0].flags = HF_GONE; hist[0].clearedDrive = 1;
+    strlcpy(hist[1].code, "P0420", 6);  // the VIN's own entry, seen earlier
+    strlcpy(hist[1].veh, vehTag.c_str(), 9);
+    hist[1].firstDrive = 4; hist[1].lastDrive = 5; hist[1].drives = 3;
+    hist[1].flags = HF_STORED;
+    histAdoptNoVin();
+    // eFirst = 2 + 5 = 7, eLast = 3 + 5 = 8 >= 5: the no-VIN sighting is the later one.
+    check(histCount == 1 && strcmp(hist[0].veh, vehTag.c_str()) == 0 &&
+          hist[0].firstDrive == 4 && hist[0].lastDrive == 8 && hist[0].drives == 5 &&
+          hist[0].flags == HF_GONE && hist[0].clearedDrive == 6,
+          "the same code under both tags is one entry: the earlier firstDrive, the drives summed, the later sighting's flags and clearedDrive + base (F2)");
+  }
+  {
+    freshCar();
+    vin = car.vin.c_str();
+    profile = &PROF_ELEMENT;
+    vehTag = vin.substring(9);
+    String et = String(profile->id);
+    prefs.putUShort(("dv_" + vehTag).c_str(), 7);  // base = 7
+    prefs.putUShort(("dv_" + et).c_str(), 1);
+    histCount = 1;
+    memset(&hist[0], 0, sizeof(hist[0]));
+    strlcpy(hist[0].code, "P0128", 6);
+    strlcpy(hist[0].veh, et.c_str(), 9);
+    hist[0].firstDrive = 1; hist[0].lastDrive = 1; hist[0].drives = 1;
+    hist[0].flags = HF_CLEARED; hist[0].clearedDrive = 0;  // never cleared on a drive number
+    histAdoptNoVin();
+    check(histCount == 1 && strcmp(hist[0].veh, vehTag.c_str()) == 0 &&
+          hist[0].firstDrive == 8 && hist[0].lastDrive == 8 && hist[0].clearedDrive == 0,
+          "clearedDrive 0 stays 0 when the entry moves onto a base (F2)");
+  }
+  {
+    freshCar();
+    vin = car.vin.c_str();
+    profile = &PROF_ELEMENT;
+    vehTag = vin.substring(9);
+    String et = String(profile->id);
+    // Nothing saved for the VIN: base 0, the numbers and the dates stay as they are.
+    prefs.putUShort(("dv_" + et).c_str(), 3);
+    histCount = 1;
+    memset(&hist[0], 0, sizeof(hist[0]));
+    strlcpy(hist[0].code, "P0420", 6);
+    strlcpy(hist[0].veh, et.c_str(), 9);
+    hist[0].firstDrive = 2; hist[0].lastDrive = 3; hist[0].drives = 3;
+    hist[0].flags = HF_CLEARED; hist[0].clearedDrive = 3;
+    DriveDate d1[2] = {{2, 100}, {3, 200}};
+    ddSave(et, d1, 2);
+    histAdoptNoVin();
+    DriveDate got[4];
+    int ng = ddLoad(vehTag, got);
+    check(histCount == 1 && strcmp(hist[0].veh, vehTag.c_str()) == 0 &&
+          hist[0].firstDrive == 2 && hist[0].lastDrive == 3 && hist[0].clearedDrive == 3 &&
+          prefs.getUShort(("dv_" + vehTag).c_str(), 0) == 3,
+          "base 0: only the tag changes, the numbers stay (F2)");
+    check(ng == 2 && got[0].drive == 2 && got[0].day == 100 && got[1].drive == 3 && got[1].day == 200 &&
+          prefs.getBytesLength(("dd_" + et).c_str()) == 0,
+          "base 0: the dates stay as they are, under the VIN's key (F2)");
+  }
+  {
+    freshCar();
+    vin = car.vin.c_str();
+    profile = &PROF_ELEMENT;
+    vehTag = vin.substring(9);
+    String et = String(profile->id);
+    prefs.putUShort(("dv_" + vehTag).c_str(), 70);  // base = 70: the VIN's own counter
+    prefs.putUShort(("dv_" + et).c_str(), 60);
+    DriveDate a[70], b[60];
+    for (int i = 0; i < 70; i++) { a[i].drive = i + 1; a[i].day = 100 + i + 1; }
+    for (int i = 0; i < 60; i++) { b[i].drive = i + 1; b[i].day = 500 + i + 1; }
+    ddSave(vehTag, a, 70);
+    ddSave(et, b, 60);
+    histCount = 0;  // no entries: only the dates move
+    histAdoptNoVin();
+    DriveDate got[DD_MAX + 1];
+    int ng = ddLoad(vehTag, got);
+    bool sorted = true;
+    for (int i = 0; i + 1 < ng; i++) sorted &= got[i].drive <= got[i + 1].drive;
+    // 130 dates in total: the 10 oldest (drives 1..10) fall away, the rest keep their days.
+    check(ng == DD_MAX && sorted && got[0].drive == 11 && got[0].day == 111 && got[ng - 1].drive == 130,
+          "over DD_MAX dates in total: the newest 120 are kept, sorted by drive (F2)");
+  }
+  {
+    freshCar();
+    car.stored = {0x0420};
+    car.answers0902 = false;  // the car cannot be asked for its VIN
+    tapWhen = "Honda Element"; tapX = 100; tapY = CHOICE_BTN[0].y + 10;
+    boot();
+    String et = String(profile->id);
+    check(prefs.getUShort(("dv_" + et).c_str(), 0) == 1 && histCount == 1 &&
+          strcmp(hist[0].code, "P0420") == 0 && strcmp(hist[0].veh, et.c_str()) == 0,
+          "a start without the VIN: P0420 filed under the profile id, one drive counted (F2)");
+    car.answers0902 = true;  // the next power-up: the VIN comes through
+    car.stored = {0x0420};
+    boot();
+    String vt = vin.substring(9);
+    check(histCount == 1 && strcmp(hist[0].code, "P0420") == 0 && strcmp(hist[0].veh, vt.c_str()) == 0 &&
+          prefs.getUShort(("dv_" + vt).c_str(), 0) == 2 &&
+          prefs.getBytesLength(("dv_" + et).c_str()) == 0 &&
+          prefs.getBytesLength(("vn_" + et).c_str()) == 0 &&
+          prefs.getBytesLength(("dd_" + et).c_str()) == 0,
+          "the next start with the VIN: one P0420 under the VIN, a drive count of 2, no ELEM keys left (F2)");
+  }
+  {
+    freshCar();
+    car.stored = {0x0420};
+    car.answers0902 = false;
+    tapWhen = "Honda Element"; tapX = 100; tapY = CHOICE_BTN[0].y + 10;
+    boot();
+    String et = String(profile->id);
+    check(prefs.getUShort(("dv_" + et).c_str(), 0) == 1,
+          "the no-VIN start counted one drive under the profile id (F2)");
+    // The VIN arrives late in the SAME power-up: setup runs again with no power cycle, so
+    // driveCountedFor still names the no-VIN tag (boot() would clear it: that is a new
+    // power-up, and there the late VIN counts a drive of its own).
+    car.answers0902 = true;
+    car.stored = {0x0420};
+    SerialBT.up = false;
+    SerialBT.addrSet = false;
+    sppAddrSet = false;
+    page = PG_GAUGES;
+    setup();
+    car.log.clear();
+    run(40000);
+    String vt = vin.substring(9);
+    check(prefs.getUShort(("dv_" + vt).c_str(), 0) == 1 && currentDrive == 1 &&
+          histCount == 1 && strcmp(hist[0].veh, vt.c_str()) == 0 &&
+          prefs.getBytesLength(("dv_" + et).c_str()) == 0,
+          "the VIN late in the same power-up: the counted drive is not counted twice (F2)");
+  }
+  freshCar();
+
+  // ---- honda.20 group 4: codes that change while driving (D)
+  {
+    // Two modules each report a code: the monitor and readCodes both use the totals.
+    freshCar();
+    car.stored = {0x0420};
+    car.twiceStored = true;
+    boot();
+    nextMonAt = 0;  // the once-a-minute monitor read happens now
+    run(5000);
+    check(!codesStale && lastCodeCount == 2, "two modules with a code each: nothing changed, nothing stale (D)");
+    size_t n = countCmd("03");
+    tab(PG_CODES);
+    run(1000);
+    check(countCmd("03") == n && !sees("Codes changed. Tap READ."), "two modules: opening CODES does not read again (D)");
+  }
+  {
+    // Only a pending code: the tab stays amber after a monitor read that found no change.
+    freshCar();
+    car.pending = {0x0171};
+    boot();
+    check(codeAlert == 1, "a pending code alone: the tab is amber (D)");
+    nextMonAt = 0;
+    run(5000);
+    check(codeAlert == 1 && !codesStale, "the amber tab survives a monitor read (D)");
+  }
+  {
+    // A code sets mid-drive: opening the tab reads again and lists it.
+    freshCar();
+    drive(4, 45, 13);
+    boot();
+    check(dtcCount == 0, "no codes at the start of the drive (D)");
+    car.stored = {0x0420};
+    nextMonAt = 0;
+    run(5000);
+    check(codesStale && codeAlert == 2, "a code sets mid-drive: red tab, list stale (D)");
+    size_t n = countCmd("03");
+    tab(PG_CODES);
+    run(1000);
+    check(countCmd("03") > n && !codesStale && dtcCount == 1 && strcmp(dtcs[0].code, "P0420") == 0 && sees("P0420"),
+          "opening CODES reads again and lists the new code (D)");
+  }
+  {
+    // The change arrives while the CODES page is open.
+    freshCar();
+    boot();
+    tab(PG_CODES);
+    check(sees("No trouble codes"), "a clean car says so (D)");
+    tft.texts.clear();
+    car.stored = {0x0420};
+    nextMonAt = 0;
+    run(5000);
+    check(sees("Codes changed. Tap READ.") && !sees("No trouble codes"),
+          "a change on the open CODES page: the note, not \"No trouble codes\" (D)");
+  }
+  freshCar();
+  // ---- end of group 4 (D)
+
+  // ---- honda.20 group 4: garbled replies (E)
+  {
+    // One garbled coolant reply between good ones: the reading stands.
+    for (const char *bad : {"7F0112\r", "?\r"}) {
+      freshCar();
+      car.coolC = 88;  // 190 F
+      drive(4, 45, 13);
+      boot();
+      float before = pids[P_ECT].value;
+      // The library appends the reply count: "01051", not "0105".
+      P_cmd = "01051"; P_rep = bad; P_n = 1;
+      uint32_t t0 = millis();
+      while (P_n > 0 && millis() - t0 < 30000) loop();   // the garbled reply goes out
+      run(200);
+      check(P_n == 0 && pids[P_ECT].valid && fabsf(pids[P_ECT].value - before) < 0.1f && before > 185,
+            std::string("one garbled coolant reply keeps the old reading: ") + (bad[0] == '?' ? "?" : "7F0112") + " (E)");
+    }
+  }
+  {
+    // One PID always garbled while the others answer: it is skipped, the setup is not restarted.
+    freshCar();
+    drive(4, 45, 13);
+    boot();
+    P_cmd = "01051"; P_rep = "7F0112\r"; P_n = 1000;
+    size_t z = countCmd("ATZ");
+    uint32_t t0 = millis();
+    while (!pids[P_ECT].unsupported && millis() - t0 < 60000) loop();
+    check(pids[P_ECT].unsupported && !pids[P_ECT].valid, "a PID that is always garbled is skipped (E)");
+    check(countCmd("ATZ") == z && state == ST_RUN && pids[P_RPM].valid, "and the setup is not restarted for it (E)");
+    P_n = 0;
+  }
+  freshCar();
+  // ---- end of group 4 (E)
+
+  // ---- honda.20 review findings (R1-R7)
+  {
+    // R1: at the pump with the key off, after a reconnect: the setup is incomplete and the
+    // profile is the default, but the trip is the Accord's. The Element must not be touched.
+    freshCar();
+    realDpn = true;
+    car.vin = "1HGCP26709A000000"; car.spec = &SPEC_ACCORD_EX; car.engAt = 0x11; car.ecuV = 14.3f;
+    prefs.putDouble("tmi_ELEM", 200.0); prefs.putDouble("tga_ELEM", 6.0);
+    drive(4, 45, 13);
+    boot();
+    run(120000);
+    String acc = profile->id;
+    check(trip.ready() && acc != "ELEM", "the Accord has a trip (R1)");
+    car.keyOn = false;
+    SerialBT.up = false;
+    run(90000);
+    check(state == ST_RUN && initIncomplete && String(profile->id) == "ELEM", "key off, link back: setup incomplete on the default car (R1)");
+    tab(PG_MORE); run(1000);
+    tapWhen = "SAVE"; tapX = 279; tapY = 136; tapN = 2; tapThenX = 266; tapThenY = 206;
+    tap(160, MPG_TILES[1].y + 26); run(8000);
+    check(prefs.getUShort(("mpgf_" + acc).c_str(), 0) == lroundf(mpgFactor * 10000) && mpgFactor > 1.0f &&
+          prefs.getUShort("mpgf_ELEM", 0) == 0, "the MPG correction is saved for the car that was driven (R1)");
+    check(prefs.getDouble("tmi_ELEM", 0) == 200.0 && prefs.getDouble("tga_ELEM", 0) == 6.0, "the other car's trip is left alone (R1)");
+    mpgFactor = 1.0f; page = PG_GAUGES;
+  }
+  {
+    // R2: an adapter that echoes every command, whatever ATE0 says.
+    freshCar();
+    simEcho = true;
+    drive(4, 45, 13);
+    boot();
+    car.log.clear();
+    int ok = 0;
+    for (int i = 0; i < 100; i++) { run(300); ok += pids[P_RPM].valid && pids[P_ECT].valid; }
+    check(ok == 100 && countCmd("0902") == 0, "an adapter that echoes commands: gauges live, no setup loop (" + std::to_string(ok) + "/100) (R2)");
+    simEcho = false;
+  }
+  {
+    // R3: the PID map never comes (0100 garbled), the protocol is known: after the retries the
+    // codes are read and the screen shows it without a tap.
+    freshCar();
+    car.stored = {0x0420};
+    drive(4, 45, 13);
+    P_cmd = "0100"; P_rep = "4100\r"; P_n = 1000000;
+    SerialBT.up = false; SerialBT.addrSet = false; sppAddrSet = false; driveCountedFor = "";  // boot(), but not its 40 s
+    setup();
+    page = PG_CODES;  // open from the start: nothing but the firmware itself redraws it
+    tft.texts.clear();
+    uint32_t t0 = millis();
+    while (!(dtcCount == 1 && !initIncomplete) && millis() - t0 < 300000) loop();
+    run(500);
+    check(dtcCount == 1 && codeAlert == 2 && sees("P0420"), "giving up on the PID map: the codes read then are on the screen (R3)");
+    P_n = 0; page = PG_GAUGES;
+  }
+  {
+    // R4: the power fails after any number of writes during the merge: the next start still
+    // ends with one P0420 under the VIN, its dates, and nothing left under ELEM.
+    bool whole = true; int cuts = 0;
+    for (int cut = 0; cut < 12; cut++) {
+      freshCar();
+      vin = car.vin.c_str(); profile = &PROF_ELEMENT; vehTag = vin.substring(9);
+      prefs.putUShort(("dv_" + vehTag).c_str(), 4);
+      prefs.putUShort("dv_ELEM", 2);
+      prefs.putString("vn_ELEM", "Honda Element");
+      DriveDate d1[2] = {{1, 100}, {2, 200}};
+      ddSave("ELEM", d1, 2);
+      histCount = 1;
+      memset(&hist[0], 0, sizeof(hist[0]));
+      strlcpy(hist[0].code, "P0420", 6); strlcpy(hist[0].veh, "ELEM", 9);
+      hist[0].firstDrive = 1; hist[0].lastDrive = 2; hist[0].drives = 2; hist[0].flags = HF_STORED;
+      histSave();
+      simNvsLeft = cut;
+      histAdoptNoVin();
+      cuts += simNvsLeft == 0;
+      simNvsLeft = -1;
+      histLoad();  // power back
+      histAdoptNoVin();
+      histLoad();
+      DriveDate got[DD_MAX];
+      int ng = ddLoad(vehTag, got);
+      bool good = histCount == 1 && vehTag == hist[0].veh && hist[0].firstDrive == 5 && hist[0].lastDrive == 6 && hist[0].drives == 2 &&
+                  ddFind(got, ng, 5) == 100 && ddFind(got, ng, 6) == 200 && prefs.getUShort(("dv_" + vehTag).c_str(), 0) >= 6 &&
+                  !prefs.getBytesLength("dv_ELEM") && !prefs.getBytesLength("dd_ELEM") && !prefs.getBytesLength("vn_ELEM");
+      if (!good) ::printf("      cut after %d writes: %d entries, veh %s, first %u, last %u, dv %u\n", cut, histCount, hist[0].veh, hist[0].firstDrive, hist[0].lastDrive, prefs.getUShort(("dv_" + vehTag).c_str(), 0));
+      whole &= good;
+    }
+    check(whole && cuts >= 6, "losing power at any point of the merge loses nothing (" + std::to_string(cuts) + " cut points) (R4)");
+  }
+  {
+    // R5: one reply lost during the setup (cranking).
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(4, 45, 13);
+    P_cmd = "0120"; P_rep = "NO DATA\r"; P_n = 1;
+    boot();
+    check(P_n == 0 && pidSupported(0x2F) && pidSupported(0x42) && ecuVolts, "one lost 0120 during the setup: the rest of the map is still read (R5)");
+    freshCar();
+    car.ecuV = 14.3f;
+    drive(4, 45, 13);
+    P_cmd = "0142"; P_rep = "NO DATA\r"; P_n = 1;
+    boot();
+    check(P_n == 0 && ecuVolts, "one lost 0142 during the setup: the voltage still comes from the car (R5)");
+    freshCar();
+    car.ecuV = 14.3f;
+    P_cmd = "0120"; P_rep = "7F0112\r"; P_n = 1;
+    boot();
+    check(P_n == 0 && pidSupported(0x2F) && pidSupported(0x42), "one garbled 0120 during the setup is asked again too (R5)");
+  }
+  {
+    // R6: choosing the car on LINK while the key is off counts no drive.
+    freshCar();
+    realDpn = true;
+    car.keyOn = false;
+    boot();
+    tab(PG_LINK);
+    tapWhen = "Which car is this?"; tapX = 100; tapY = CHOICE_BTN[1].y + 10;
+    tap(ROW_VEHICLE.x + 20, ROW_VEHICLE.y + 6);
+    run(5000);
+    check(initIncomplete && currentDrive == 0 && prefs.getUShort("dv_ELEM", 0) == 0 && prefs.getUShort("dv_ACLX", 0) == 0,
+          "choosing the car with the key off counts no drive (R6)");
+    page = PG_GAUGES;
+  }
+  {
+    // R6b: Vehicle tapped while the car's first answer is on its way: the setup comes first.
+    freshCar();
+    realDpn = true;
+    car.keyOn = false;
+    boot();
+    tab(PG_LINK);
+    while (curPid >= 0) loop();
+    car.keyOn = true;
+    while (curPid < 0 || curPid == P_VOLT) loop();
+    tapWhen = "Which car is this?"; tapX = 100; tapY = CHOICE_BTN[1].y + 10;
+    handleTap(ROW_VEHICLE.x + 20, ROW_VEHICLE.y + 6);
+    check(state == ST_INIT && currentDrive == 0 && prefs.getUShort("dv_ACLX", 0) == 0,
+          "Vehicle tapped just as the car wakes: no drive counted before the setup (R6)");
+    tapWhen = nullptr;
+    run(60000);
+    check(detectedBy == "VIN" && currentDrive == 1, "and the setup then finds the car by itself (R6)");
+    page = PG_GAUGES;
+  }
+  {
+    // R7: the refusal covers a warning; leaving the tab brings the warning back.
+    freshCar();
+    car.stored = {0x0420};
+    car.pendingBusy = true;
+    drive(5, 30, 2.6);
+    boot();
+    tab(PG_CODES);
+    run(3000);
+    check(codesShort && sees("Pending list cut short. Try engine running."), "the pending list is cut short (R7)");
+    tap(266, 218); tap(240, 218);
+    check(sees("The car is moving. Stop first, then clear."), "the refusal covers that note (R7)");
+    tab(PG_GAUGES);
+    tft.texts.clear();
+    tab(PG_CODES);
+    check(!sees("The car is moving. Stop first, then clear.") && sees("Pending list cut short. Try engine running."),
+          "after a tab change the refusal is gone and the warning is back (R7)");
+  }
+  freshCar();
+  // ---- end of review findings
+
+  // ---- honda.20 group 5
+  // The three fixes of honda.20, each with a test that fails without the fix:
+  //   I  a freeze-frame field the car did not report is "--" on the web history page,
+  //      not the raw marker (65535 / 255 / 32767 / 127); a real 0 still shows 0.
+  //   M  the "car is moving" refusal is a note that dies with the tab.
+  //   L  the range tile: "--" while the trip learns, "E" under 10 mi, "~10 mi" just above.
+  {
+    // I: a sparse freeze frame on the web page: "--" for every field the car did not
+    // report, and none of the raw marker numbers in the freeze frame text.
+    freshCar();
+    car.stored = {0x0420};
+    car.ff = 0x0420;
+    car.ffSparse = true;  // only the frame's DTC is answered: every field PID is NO DATA
+    boot();
+    handleRoot();
+    int p = web.body.indexOf("Freeze frame: ");
+    String ffdiv = p >= 0 ? web.body.substring(p, web.body.indexOf("</div>", p)) : String("<missing>");
+    check(p >= 0 && ffdiv.indexOf("--") >= 0, "the web freeze frame shows -- for fields the car did not report (I)");
+    check(ffdiv.indexOf("65535") < 0 && ffdiv.indexOf("32767") < 0 &&
+          ffdiv.indexOf("255") < 0 && ffdiv.indexOf("127") < 0,
+          "...and no raw marker number in the freeze frame text (I)");
+  }
+  {
+    // I: a field the car really reports as 0 (0 mph, 0 trims) still shows 0, not "--".
+    freshCar();
+    car.stored = {0x0420};
+    car.ff = 0x0420;
+    car.mph = 0; car.stft = 0; car.ltft = 0;  // reported, and truly zero
+    boot();
+    handleRoot();
+    int p = web.body.indexOf("Freeze frame: ");
+    String ffdiv = p >= 0 ? web.body.substring(p, web.body.indexOf("</div>", p)) : String("<missing>");
+    check(p >= 0 && ffdiv.indexOf("0 mph") >= 0 && ffdiv.indexOf("trims 0/0") >= 0 &&
+          ffdiv.indexOf("--") < 0,
+          "a freeze frame of real zeros shows 0, not -- (I)");
+  }
+  {
+    // M: the refusal note dies with the tab: away and back, the screen is clean.
+    freshCar();
+    car.stored = {0x0420};
+    drive(5, 30, 2.6);
+    boot();
+    tab(PG_CODES);
+    run(3000);  // the speed reading is up: the car is moving
+    tap(266, 218);  // CLEAR
+    tap(240, 218);  // CLEAR CODES: refused while the car moves
+    check(sees("The car is moving. Stop first, then clear."), "the refusal is on screen (M)");
+    tab(PG_GAUGES);
+    check(codesNote.length() == 0 && !noteWarn, "the refusal note is cleared when the tab changes (M)");
+    tft.texts.clear();  // before the page is drawn again, or the check below sees nothing
+    tab(PG_CODES);
+    run(500);
+    check(!sees("The car is moving. Stop first, then clear."),
+          "the refusal note is gone after leaving the CODES tab and coming back (M)");
+  }
+  {
+    // L: the range tile on MORE: "--" while the trip average is learning, then "E"
+    // below 10 mi and "~10 mi" just above 10.
+    freshCar();
+    car.fuel = 22;  // a nearly empty tank: the range stays in single digits
+    car.mafGps = 60.0f / 3600.0f * AIR_G_PER_GAL / 2.5f;  // 2.5 mpg at 60 mph
+    mpgFactor = 1.0f;
+    boot();
+    trip.reset();
+    drive(5, 60, car.mafGps);
+    tab(PG_MORE);
+    auto seesExact = [](const char *s) { for (auto &t : tft.texts) if (t == s) return true; return false; };
+    auto rangeBox = [&](uint16_t col) {  // a pixel of the range tile's value box in col
+      for (int y = RANGE_TILE.y + 22; y < RANGE_TILE.y + TILE_H - 4; y++)
+        for (int x = RANGE_TILE.x + 4; x < RANGE_TILE.x + TILE_W - 4; x++)
+          if (tft.px[y * W + x] == col) return true;
+      return false;
+    };
+    run(6000);  // under 0.2 mi at 60 mph: the trip average is still learning
+    check(!trip.ready() && seesExact("--") && rangeBox(C_EDGE),
+          "the range tile is -- while the trip average is learning (L)");
+    // past 0.2 mi the trip average is ready: 22% of 15.9 gal at 2.5 mpg is 8.7 mi,
+    // under the 10 mi where the tile (which truncates to whole 10s) shows "E".
+    // 8.7 is above the old 5 mi limit too, so the limit itself is what is being tested.
+    run(10000);
+    check(trip.ready() && seesExact("E") && !rangeBox(C_EDGE), "the range tile is E below 10 mi (L)");
+    car.fuel = 43;  // a jump over 20 snaps the smoothed level: 43% is 17.1 mi, truncates to ~10
+    run(2000);
+    check(seesExact("~10 mi"), "the range tile is ~10 mi just above 10 (L)");
+  }
+  freshCar();
+  // ---- end of group 5
+
+  // ---- honda.20 fixes: one failing-without-the-fix test per item
+  // (H) an update that never opened (Update.begin() refused): the home screen comes back
+  // on the next homeLoop pass, not 30 s later when the idle watchdog gives up.
+  {
+    portalNvsClear();
+    portalRounds = false; portalCand = 0; homeWifiUp = true;
+    // The vehicle-mode tests above left the firmware out of home mode: put it back, or
+    // homeLoop never runs and the screen below is never redrawn.
+    portalActive = false; state = ST_HOME;
+    simWifi.status = WL_CONNECTED; portalLastStatus = WL_CONNECTED;
+    int ab0 = Update.aborts;
+    tft.texts.clear();
+    ElegantOTA.request();  // what /ota/start does: onStart, then Update.begin()
+    Update.running = false;  // begin() refused: nothing is actually receiving
+    run(300);
+    check(sees("http://honda-obd.local") && Update.aborts == ab0,
+          "an update that never opened: the home screen comes back at once (H)");
+  }
+  // Truck mode from here on (boot() = power cycle + 40 s).
+  // (A) the setup ran while the car was silent (every OBD query NO DATA, AT fine): the
+  // gauges run on the defaults, and the first reading that gets through redoes the setup,
+  // codes and all.
+  car.stored = {0x0420};
+  car.allNoData = true;
+  prefs.remove("hist");
+  dtcCount = 0;
+  boot();
+  check(dtcCount == 0 && histCount == 0, "a silent car: power-up reads no codes and records none (A)");
+  car.allNoData = false;
+  run(60000);
+  check(dtcCount == 1 && histCount == 1, "the car wakes: the setup is redone and the codes read (A)");
+  // (B) the alert bar blinks on every page, CODES included: it is the only live warning there.
+  car.coolC = 120;
+  boot();
+  tab(PG_CODES);
+  bool barSeen = false;
+  for (int i = 0; i < 20 && !barSeen; i++) {
+    run(600);
+    for (int x = 0; x < W && !barSeen; x++)
+      if (tft.px[(H - 2) * W + x] == C_BAD) barSeen = true;
+  }
+  check(barSeen, "the alert bar shows on the CODES page too (B)");
+  car.coolC = 88;
+  run(3000);
+  // (D) the light / code count changing mid-drive marks the list on screen stale: it says
+  // so, and opening the tab again reads again.
+  car.stored = {0x0420};
+  prefs.remove("hist");
+  boot();
+  tab(PG_CODES);
+  car.stored.clear();
+  nextMonAt = 0;  // the once-a-minute monitor read happens now
+  run(5000);
+  check(sees("Codes changed. Tap READ."), "a code count that changed mid-drive: the list says it is stale (D)");
+  tab(PG_GAUGES);
+  tab(PG_CODES);  // the list is stale: opening the tab reads again
+  run(1000);
+  check(dtcCount == 0 && sees("No trouble codes"), "opening the stale CODES tab reads again (D)");
+  // (E) a reply that is not the answer to the query sent is thrown away, not parsed.
+  car.garble = true;
+  boot();
+  run(20000);
+  check(!pids[P_RPM].valid, "a garbled reply is not taken as data (E)");
+  car.garble = false;
+  // (I) a freeze frame field the vehicle does not report shows "--" / null, not 0.
+  car.stored = {0x0420};
+  car.ff = 0x0420;
+  car.ffSparse = true;
+  prefs.remove("hist");
+  boot();
+  tab(PG_CODES);
+  tap(100, rowTop[0] + 6);  // the code's details
+  check(sees("-- rpm") && sees("Coolant -- F"), "freeze frame fields the car did not report show -- (I)");
+  handleJson();
+  check(web.body.indexOf("\"coolantF\":null") >= 0, "...and are null in the JSON (I)");
+  car.ffSparse = false;
+  car.ff = 0;
+  // (M) a refusal note is a warning: amber, not the green of good news.
+  car.stored = {0x0420};
+  drive(5, 30, 2.6);
+  boot();
+  tab(PG_CODES);
+  run(3000);  // the speed reading is up: the car is moving
+  tap(266, 218);  // CLEAR
+  tap(240, 218);  // CLEAR CODES: refused while the car moves
+  check(sees("The car is moving. Stop first, then clear."), "clear while moving is refused (M)");
+  bool warnSeen = false, goodSeen = false;
+  for (int yy = 52; yy <= 72; yy++)
+    for (int xx = 8; xx < W - 8; xx++) {
+      uint16_t c = tft.px[yy * W + xx];
+      if (c == C_WARN) warnSeen = true;
+      if (c == C_GOOD) goodSeen = true;
+    }
+  check(warnSeen && !goodSeen, "the refusal note is amber, not green (M)");
+  // (L) the range estimate is capped at ~990 mi: a full tank and a learning trip cannot
+  // print a number the car will never make.
+  car.fuel = 100;
+  car.mafGps = 0.2;
+  trip.reset();
+  mpgFactor = 1.0f;
+  drive(5, 60, 0.2);
+  tab(PG_MORE);
+  run(25000);
+  check(sees("~990 mi"), "range estimate capped at ~990 mi (L)");
+  car.fuel = 62;
+  car.mafGps = 2.6;
+  tab(PG_GAUGES);
+  run(1000);
+  // (F) codes saved before the VIN could be read merge onto the VIN's counter: the drives
+  // add up, the later sighting wins, the dates follow.
+  car.stored = {0x0420};
+  prefs.remove("hist");
+  boot();
+  String vt = vin.substring(9);
+  histCount = 2;
+  memset(&hist[0], 0, sizeof(hist[0]));
+  memset(&hist[1], 0, sizeof(hist[1]));
+  strlcpy(hist[0].code, "P0420", 6);
+  strlcpy(hist[0].veh, profile->id, 9);
+  hist[0].firstDrive = 1; hist[0].lastDrive = 2; hist[0].drives = 2;
+  strlcpy(hist[1].code, "P0420", 6);
+  strlcpy(hist[1].veh, vt.c_str(), 9);
+  hist[1].firstDrive = 2; hist[1].lastDrive = 3; hist[1].drives = 2;
+  prefs.putUShort(("dv_" + String(profile->id)).c_str(), 2);
+  prefs.putUShort(("dv_" + vt).c_str(), 3);
+  DriveDate dd0[2] = {{3, 300}}, dd1[2] = {{1, 100}, {2, 200}};
+  ddSave(vt, dd0, 1);
+  ddSave(String(profile->id), dd1, 2);
+  histAdoptNoVin();
+  check(histCount == 1 && strcmp(hist[0].veh, vt.c_str()) == 0 && strcmp(hist[0].code, "P0420") == 0 &&
+        hist[0].firstDrive == 2 && hist[0].lastDrive == 5 && hist[0].drives == 4,
+        "no-VIN codes merge onto the VIN's drive counter (F)");
+  check(prefs.getUShort(("dv_" + vt).c_str(), 0) == 5 &&
+        prefs.getBytesLength(("dv_" + String(profile->id)).c_str()) == 0,
+        "the merged counter is saved and the no-VIN key removed (F)");
+  DriveDate got[8];
+  int ng = ddLoad(vt, got);
+  check(ng == 3 && got[0].drive == 3 && got[0].day == 300 && got[1].drive == 4 && got[1].day == 100 &&
+        got[2].drive == 5 && got[2].day == 200 &&
+        prefs.getBytesLength(("dd_" + String(profile->id)).c_str()) == 0,
+        "the drive dates follow the merge (F)");
+  // (G) a code already marked gone keeps its own ended-drive: a later clear is not the
+  // moment it went away.
+  memset(&hist[0], 0, sizeof(hist[0]));
+  strlcpy(hist[0].code, "P0420", 6);
+  strlcpy(hist[0].veh, vehTag.c_str(), 9);
+  hist[0].flags = HF_GONE;
+  hist[0].clearedDrive = 7;
+  histCount = 1;
+  currentDrive = 9;
+  histMarkCleared();
+  check(hist[0].flags == HF_GONE && hist[0].clearedDrive == 7,
+        "a code already marked gone keeps its ended-drive (G)");
+  // (C/J) with the car silent the adapter's own voltage reading is not marked unsupported,
+  // and runtime skips come back within seconds of the car waking, not a minute later.
+  car.ecuV = 0;
+  car.atrvNoData = true;
+  car.allNoData = true;
+  lastEcuOk = 0;
+  boot();
+  run(8000);
+  car.allNoData = false;
+  car.atrvNoData = false;
+  run(15000);
+  check(pids[P_VOLT].valid && pids[P_ECT].valid,
+        "a car that was silent: readings come back within seconds of waking (C/J)");
+  // (N) an empty ATRV answer: the library's batteryVoltage() chops the payload's last
+  // character without checking there is one - a heap under-run, and a 0 V "reading". The
+  // new reader parses it itself: a miss like any other, never a value.
+  car.atrvBlank = true;
+  voltFactor = 1.0f;  // the saved calibration must not turn -1 into a number
+  prefs.putUShort("vfac", 10000);
+  boot();
+  run(25000);
+  check(!pids[P_VOLT].valid && pids[P_VOLT].value >= -0.001f,
+        "an empty ATRV answer is a missed reading, never 0 V (N)");
+  tab(PG_MORE);  // step away and back: the tile is on GAUGES, and tapping the active tab
+  tab(PG_GAUGES);  // would not redraw - the page has to be rebuilt for the tile to repaint
+  run(1500);
+  check(!pids[P_VOLT].valid && pids[P_VOLT].value >= -0.001f && sees("--") && !sees("0.0"),
+        "the battery tile draws -- and no 0.0 after three empty ATRV answers (N)");
+  car.atrvBlank = false;
+  run(5000);  // the adapter answers again: back within its 3 s retry
+  check(pids[P_VOLT].valid && pids[P_VOLT].value > 6.0f,
+        "a good ATRV answer after the misses reads as the adapter's voltage (N)");
+  // (K) a link lost mid-query leaves the library's (private) query state machine waiting
+  // for an answer that will never come, and begin() does not reset it: a fresh setup
+  // rebuilds the object, so the new session asks instead of swallowing a reply.
+  // (K) a link lost mid-query leaves the library's (private) query state machine waiting
+  // for an answer that will never come; begin() does not reset it, so the first read of
+  // the new session waits out the whole response timeout before it asks again. Rebuilding
+  // the object in tryInit starts the session clean: the first reading comes at once.
+  car.atrvBlank = false; car.garble = false;
+  drive(3, 38, 11);
+  boot();
+  uint32_t g = millis();
+  while (curPid < 0 && millis() - g < 10000) loop();  // wait for a query to be in flight
+  check(curPid >= 0, "a query is in flight to drop (K)");
+  SerialBT.up = false;                // the link drops right there
+  g = millis();
+  while (state == ST_RUN && millis() - g < 20000) loop();   // the firmware notices
+  g = millis();
+  while (state != ST_RUN && millis() - g < 60000) loop();   // it reconnects and sets up again
+  uint32_t t0 = millis();
+  while (!pids[P_RPM].valid && millis() - t0 < 30000) loop();
+  uint32_t dt = millis() - t0;
+  check(state == ST_RUN && dt < 1500, "a fresh session asks instead of waiting for a lost reply (K)");
+  run(2000);
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));
   ::printf("\n%d passed, %d failed\n", passed, failed);

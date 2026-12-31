@@ -12,7 +12,8 @@
 
   Pages (tabs at the top):
     GAUGES  RPM, speed, coolant, intake air, battery, load, throttle, fuel trims.
-            Tap the RPM / speed area to switch between day and night brightness.
+            Always at full brightness (a tap-to-dim night mode was too easy to
+            trigger by accident in the car, so it is gone).
     MORE    Bank 2 fuel trims (V8), transmission temp (GM CAN trucks, experimental),
             timing advance, MAF, manifold pressure, fuel level.
     CODES   Read stored + pending trouble codes, check engine light status, clear codes.
@@ -25,6 +26,7 @@
 */
 
 #include <Arduino.h>
+#include <new>
 #include <TFT_eSPI.h>
 #include <BluetoothSerial.h>
 #include <ELMduino.h>
@@ -40,7 +42,7 @@
 #include "dtc_text.h"
 #include "cars.h"
 
-#define FW_VERSION "0.5.8-honda.19"
+#define FW_VERSION "0.5.8-honda.20"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -120,6 +122,7 @@ static int vinYear = 0;
 static String detectedBy;   // "VIN" or "protocol"
 static int codeAlert = 0;   // last code read: 0 none, 1 codes listed, 2 stored codes / MIL
 static uint8_t lastCodeCount = 0;  // stored-code count the CODES tab was last drawn with
+static bool codesStale = false;    // the vehicle's light / code count changed since the list was read
 
 static uint8_t adapterMac[6];
 static bool haveAdapter = false;
@@ -139,6 +142,17 @@ static uint32_t lastEcuOk = 0;      // last successful reading from the vehicle
 static bool ecuNoAnswer = false;    // ELM said UNABLE TO CONNECT (key off?)
 static uint32_t pollPauseUntil = 0;
 static int timeoutsInRow = 0;
+// The setup ran without the vehicle answering anything worth trusting (no protocol, or
+// no PID map): the gauges run on the defaults, and the setup is redone on the first
+// reading that gets through - a few tries in a row, then it is left alone and the CODES
+// page says why. Reset by a setup that completes, or by a new Bluetooth connection.
+static bool initIncomplete = false;
+static uint8_t initRetries = 0;
+static const uint8_t INIT_MAX_RETRIES = 3;
+// The adapter named a protocol for this connection (ATDPN answered 1-9). Without one, a
+// code read would ask questions in a guessed layout and record what is not there: reads
+// and clears are refused until a setup learns the protocol.
+static bool protoKnown = false;
 static uint32_t okCount = 0, rateWindowStart = 0;
 static float readingsPerSec = 0;
 
@@ -473,10 +487,41 @@ static float rdIat() { return elm.intakeAirTemp(); }
 // Battery: from the engine computer if it reports it (PID 42), else the adapter's own reading, which
 // cheap clones get wrong by volts, so that one can be corrected on the LINK page.
 static bool ecuVolts = false;       // set after connecting
+static int ecuVoltMisses = 0;       // NO DATA / garbled on PID 42 in a row while the car answers
+static uint32_t voltMissOkAt = 0;   // lastEcuOk at the previous 0142 miss: it moved = the car answered
+static int voltSilentMisses = 0;    // 0142 misses with no other PID answer in between (the car is silent)
 static float voltFactor = 1.0f;     // saved correction for the adapter's reading
 static float mpgFactor = 1.0f;      // saved correction from calibrating at a fill-up
 static char lastProto = 0;          // the protocol the car last answered on (0 = none saved)
-static float rdVolt() { return ecuVolts ? elm.ctrlModVoltage() : elm.batteryVoltage() * voltFactor; }
+// The adapter's own reading (ATRV), in the same two-step non-blocking pattern as the
+// library's other values. The library's batteryVoltage() does the same, but it chops the
+// payload's last character without checking there is one: an empty successful answer
+// writes before the buffer. Parsing it here cannot under-run.
+static bool voltQueryPending = false;
+static float rdVolt() {
+  if (ecuVolts) return elm.ctrlModVoltage();
+  if (!voltQueryPending) {
+    elm.sendCommand("ATRV");
+    voltQueryPending = true;
+  } else {
+    elm.get_response();
+    if (elm.nb_rx_state != ELM_GETTING_MSG) {
+      voltQueryPending = false;
+      if (elm.nb_rx_state == ELM_SUCCESS) {
+        const char *p = elm.payload;
+        if (!strncmp(p, "ATRV", 4)) p += 4;
+        char *end = nullptr;
+        float v = strtof(p, &end);
+        // Nothing parsed, or no battery in range: -1, a missed reading pollStep skips -
+        // never a 0 V "reading". The range is checked before the saved correction, which
+        // is bounded to 0.5..1.5 anyway.
+        if (end == p || v < 6.0f || v > 20.0f) return -1.0f;
+        return v * voltFactor;
+      }
+    }
+  }
+  return 0.0f;  // still waiting: pollStep returns on ELM_GETTING_MSG before using this
+}
 static float rdLoad() { return elm.engineLoad(); }
 static float rdTps() { return elm.throttle(); }
 static float rdStft() { return elm.shortTermFuelTrimBank_1(); }
@@ -656,8 +701,8 @@ static void drawSimpleTile(const Tile &tile, PidId id, int decimals, uint16_t co
 // Coolant at or over 230 F (clearing only below 225, so a reading hovering at the
 // threshold cannot flap the alert and repaint the whole page every second), or car
 // voltage under 11.8 V for 15 s with the engine running: a blinking red bar along the
-// bottom edge of whatever page is showing
-// (the CODES tab tints itself instead, and the page is already the story there).
+// bottom edge of whatever page is showing, CODES included - a light or a charging
+// problem matters there too, and the bar is the only thing that says so.
 // The GAUGES tiles colour themselves (coolant red at 230+, battery red under
 // 11.8), so the bar only has to say "something is up". Hondas drop charging
 // voltage on purpose at light load, so the charging threshold is low and needs
@@ -681,7 +726,7 @@ static void alertStep() {
     if (millis() - lowVoltSince < 15000) low = false;
   } else lowVoltSince = 0;
   alertState = hot ? (low ? 3 : 1) : low ? 2 : 0;
-  bool want = alertState && page != PG_CODES;  // the CODES tab tints itself instead
+  bool want = alertState;  // every page, CODES included: the bar is the only live warning there
   if (!want) {
     // Nothing to show: leave the page alone (a fill every second would clip the buttons
     // along the bottom), and repaint once when an alert goes away so the strip leaves
@@ -701,6 +746,7 @@ static void alertStep() {
 // mid-drive tints the CODES tab, the same way a code read at connection does.
 static void drawTabs();
 static void drawStatusDot(bool force);
+static void drawCodesPage();
 static uint32_t nextMonAt = 60000;  // first check a minute after power-up; nextPid() sets the
                                     // next one when the query goes out, so a reply that does
                                     // not parse cannot turn into a request flood
@@ -713,8 +759,10 @@ static void monitorStep(float v) {
     lastCodeCount = codes;
     codeAlert = (mil || codes) ? 2 : 0;  // same rule as the CODES page read: any light or
                                          // stored code is red; only pending codes are amber
+    codesStale = true;  // the list on the CODES page is from before this change
     drawTabs();
     drawStatusDot(true);
+    if (page == PG_CODES) drawCodesPage();  // show the changed note on the list that is up
   }
 }
 
@@ -764,9 +812,54 @@ static int nextPid() {
 }
 
 static void enterInit();
+static void retryIncompleteSetup();
 static void readTransTemp();
 static bool longUsed = false;  // the fluid temperature has to be fetched with longReply()
 static uint32_t nextTransAt = 0;
+
+// Does the payload carry the reply header the query just sent for (service + 4, PID),
+// the check readMode01() does by hand? A clone that garbles a reply, or a leftover
+// from a dropped link, answers ELM_SUCCESS with something that is not the answer: the
+// library would parse whatever it found, so the value has to be thrown away.
+static bool replyHeaderOk() {
+  // Mode 01 PID of the query (0 = not a Mode 01 PID: the adapter's own ATRV reading).
+  uint8_t pid = curPid == P_VOLT && ecuVolts ? 0x42 : PID_CODE[curPid];
+  if (!pid) return true;
+  // Searched as text, like the library does: an adapter that echoes commands puts "010C1" in
+  // front, an odd number of digits, so pairing them up into bytes would miss the reply.
+  char head[5];
+  snprintf(head, sizeof(head), "41%02X", pid);
+  return strstr(elm.payload, head) != nullptr;
+}
+
+// A missed 0142 while ecuVolts is true (NO DATA, or a garbled reply that is not for our
+// query): count it. Only a miss with another PID's answer since the previous 0142 miss
+// (lastEcuOk moved) counts towards the fallback - the car is answering and skips PID 42
+// alone. Misses with the whole car silent (key off) say nothing about where the reading
+// comes from: they go to their own counter, and three in a row blank the value (the tile
+// draws "--") with ecuVolts standing - the next good reading restores it. voltMissOkAt
+// remembers lastEcuOk for the next miss either way. True when the source fell back to
+// the adapter. Every page's nextPid() puts an RPM/SPD (or another) answer between two
+// 0142 queries while the car answers, so real misses are never mistaken for silent ones.
+static bool voltMiss() {
+  bool fell = false;
+  if (lastEcuOk == voltMissOkAt) {
+    // the whole car is silent: the last reading is not live either, but its source stands
+    if (++voltSilentMisses >= 3) {
+      voltSilentMisses = 0;
+      pids[P_VOLT].valid = false;
+      pids[P_VOLT].dirty = true;
+    }
+  } else if (++ecuVoltMisses >= 3) {
+    // the car answers and skips PID 42 three times in a row: the adapter's reading takes over
+    ecuVolts = false;
+    ecuVoltMisses = 0;
+    voltSilentMisses = 0;
+    fell = true;
+  }
+  voltMissOkAt = lastEcuOk;
+  return fell;
+}
 
 // One step of the non-blocking query cycle. Call often.
 static void pollStep() {
@@ -783,16 +876,82 @@ static void pollStep() {
   int8_t s = elm.nb_rx_state;
   if (s == ELM_GETTING_MSG) return;
 
-  if (s == ELM_SUCCESS) {
+  if (s == ELM_SUCCESS && !replyHeaderOk()) {
+    // Not the answer to the query that was sent: no value is touched and the vehicle is
+    // not credited with being awake. Counted like a timeout, so four in a row set up again.
+    Serial.printf("PID %d: reply not for our query: '%s'\n", curPid, elm.payload);
+    if (curPid == P_VOLT && ecuVolts && voltMiss()) {
+      // A garbled PID 42 answer counts like a miss: three real misses in a row fall back
+      // to the adapter's reading, the same way as NO DATA. The PID's own skip counter stays
+      // out of it - the reading is not missing, only its source changed.
+      curPid = -1;
+      return;
+    }
+    if (++p.fails >= 3) {
+      p.unsupported = true;
+      p.retryAt = millis() + 60000;
+      if (p.valid) p.dirty = true;
+      p.valid = false;
+    }
+    if (++timeoutsInRow >= 4) {
+      timeoutsInRow = 0;
+      curPid = -1;
+      invalidateAll();
+      enterInit();
+      return;
+    }
+  } else if (s == ELM_SUCCESS) {
+    if (curPid == P_VOLT && !ecuVolts && v < 0) {
+      // The adapter's own voltage answer was empty, non-numeric or no battery in range
+      // (rdVolt's -1): a missed reading, not a value. Value and validity stand; counted
+      // like a no-data miss, and never toward the four that set up again.
+      if (++p.fails >= 3) {
+        p.unsupported = true;
+        // The adapter may answer properly next time: retry soon, not in a minute.
+        p.retryAt = millis() + 3000;
+        if (p.valid) p.dirty = true;
+        p.valid = false;
+        Serial.printf("PID %d: unusable ATRV answer, skipping\n", curPid);
+      }
+      curPid = -1;
+      return;
+    }
     float nv = p.conv ? p.conv(v) : v;
     if (!p.valid || fabsf(nv - p.value) > 0.05f) p.dirty = true;
     p.value = nv;
     p.valid = true;
     p.fails = 0;
     timeoutsInRow = 0;
+    if (curPid == P_VOLT) {  // a good reading: both miss counters start over
+      ecuVoltMisses = 0;
+      voltSilentMisses = 0;
+      voltMissOkAt = lastEcuOk;
+    }
     if (curPid != P_VOLT) {
+      if (millis() - lastEcuOk > 3000) {
+        // The car was silent (key off?): PIDs skipped during that time are asked for
+        // again now that it answers. Only runtime skips - what the PID map rules out
+        // stays ruled out.
+        // Not the transmission: a by-hand read that fails can itself take that long.
+        for (Pid &q : pids)
+          if (q.unsupported && &q != &pids[P_TRANS]) {
+            q.unsupported = false;
+            q.fails = 0;
+          }
+        ecuVoltMisses = 0;    // misses with the key off say nothing about the car's reading:
+        voltSilentMisses = 0; // they must not carry over to count against it after the wake
+        voltMissOkAt = 0;
+      }
       lastEcuOk = millis();
       ecuNoAnswer = false;
+      if (initIncomplete) {
+        // The car answers after all: redo the setup that ran without it (a few tries in
+        // a row, then it is left alone - see retryIncompleteSetup).
+        initIncomplete = false;
+        curPid = -1;
+        retryIncompleteSetup();
+        return;
+      }
     }
     okCount++;
     if (curPid == (haveMaf() ? P_MAF : P_MAP)) tripStep();
@@ -800,14 +959,22 @@ static void pollStep() {
     if (curPid == P_MON) monitorStep(nv);
   } else if (s == ELM_NO_DATA) {
     timeoutsInRow = 0;
-    if (curPid == P_VOLT && ecuVolts) {  // listed but not answered: use the adapter's
-      ecuVolts = false;
-    } else if (++p.fails >= 3) {
-      p.unsupported = true;
-      p.retryAt = millis() + 60000;
-      if (p.valid) p.dirty = true;
-      p.valid = false;
-      Serial.printf("PID %d: no data, skipping for a minute\n", curPid);
+    if (curPid == P_VOLT && ecuVolts) {  // listed but not answered: see voltMiss() above -
+      // three real misses fall back to the adapter's reading, three silent ones blank
+      // the value with ecuVolts standing. Below that, the value and ecuVolts stand.
+      voltMiss();
+    } else if (curPid != P_VOLT || millis() - lastEcuOk < 3000) {
+      // The adapter's own voltage reading: only a car that is answering can make it
+      // fail. With the key off everything comes back NO DATA, and that says nothing
+      // about the reading - it must not count, and must not mark it unsupported.
+      if (++p.fails >= 3) {
+        p.unsupported = true;
+        // Whole car silent: it may simply not be asked for yet - retry soon, not in a minute.
+        p.retryAt = millis() + (millis() - lastEcuOk > 3000 ? 3000 : 60000);
+        if (p.valid) p.dirty = true;
+        p.valid = false;
+        Serial.printf("PID %d: no data, skipping\n", curPid);
+      }
     }
   } else if (s == ELM_UNABLE_TO_CONNECT) {
     // Adapter is fine but the vehicle does not answer: usually the key is off.
@@ -832,6 +999,7 @@ static void finishPending() {
   uint32_t t = millis();
   while (curPid >= 0 && millis() - t < 8000) pollStep();
   curPid = -1;
+  voltQueryPending = false;  // an ATRV query abandoned here: the next read sends its own
 }
 
 // ------------------------------------------------------------------ tab bar
@@ -1058,6 +1226,9 @@ static const Tile MORE_TILES[6] = {
 static const Tile MPG_TILES[2] = {{4, 40, "MPG now"}, {110, 40, "MPG trip"}};
 // Estimated distance to empty, under the fuel-level tile (Hondas with a known tank).
 static const Tile RANGE_TILE = {216, 156, "Range (est)"};
+// What the range tile was last drawn with (a key, not a string: redraw only on change,
+// and again when the page is redrawn - see drawMoreStatic and updateMore).
+static int rangeShownKey = -1000;
 // Third row on the automatic Accord.
 static const Tile ATF_TILE = {4, 160, "Trans fluid F"}, B2_TILE = {110, 160, "B2 trim (%)"};
 static String mpgShown[2];
@@ -1082,6 +1253,7 @@ static void drawMoreStatic() {
   for (int i = 0; i < 6; i++) drawTileFrame(isHonda() && i < 2 ? MPG_TILES[i] : MORE_TILES[i]);
   if (isHonda()) drawTileFrame(RANGE_TILE);
   mpgShown[0] = mpgShown[1] = "";
+  rangeShownKey = -1000;  // the range tile goes with them: draw it again on the next update
   if (isAuto()) drawTileFrame(ATF_TILE);
   if (isAuto() && profile->banks > 1) drawTileFrame(B2_TILE);
   tft.setTextDatum(TL_DATUM);
@@ -1143,15 +1315,24 @@ static void updateMore() {
     float v = pids[P_FUEL].value;
     drawSimpleTile(MORE_TILES[5], P_FUEL, 0, v < 10 ? C_BAD : v < 20 ? C_WARN : C_TEXT);
     pids[P_FUEL].dirty = false;
-    // The level is smoothed in pollStep(), on each successful read; here it only feeds
-    // the estimate. No reading yet: show "--" rather than a number built on a stale 0.
-    if (isHonda() && profile->spec->tankGal > 0 && trip.ready()) {
-      if (!pids[P_FUEL].valid) drawTileValue(RANGE_TILE, "--", C_EDGE);
-      else {
-        float range = fuelSmooth / 100.0f * profile->spec->tankGal * fminf(trip.mpg() * mpgFactor, 99.0f);
-        drawTileValue(RANGE_TILE, range < 5 ? String("E") : String("~") + String((int)(range / 10) * 10) + " mi",
-                      range < 40 ? C_WARN : C_TEXT);
-      }
+  }
+  // The range estimate follows the smoothed level and the trip average (the level is
+  // smoothed in pollStep(), on each successful read). No reading yet, or the trip average
+  // still learning: "--" rather than a number built on a stale 0. Capped at "~990 mi".
+  if (isHonda() && profile->spec->tankGal > 0) {
+    int key;
+    if (!trip.ready()) key = -2;
+    else if (!pids[P_FUEL].valid) key = -1;
+    else {
+      float range = fuelSmooth / 100.0f * profile->spec->tankGal * fminf(trip.mpg() * mpgFactor, 99.0f);
+      int mi = (int)(range / 10) * 10;
+      key = range < 10 ? -3 : mi > 990 ? 990 : mi;  // under 10 mi the tile rounds to 0: show "E"
+    }
+    if (key != rangeShownKey) {
+      rangeShownKey = key;
+      if (key == -1 || key == -2) drawTileValue(RANGE_TILE, "--", C_EDGE);
+      else if (key == -3) drawTileValue(RANGE_TILE, "E", C_WARN);
+      else drawTileValue(RANGE_TILE, String("~") + String(key) + " mi", key < 40 ? C_WARN : C_TEXT);
     }
   }
 }
@@ -1169,6 +1350,10 @@ static int milState = -1;  // -1 unknown, 0 off, 1 on
 static int milCount = 0;
 static int dtcRepeats = 0;  // stored codes listed again by a second module: milCount counts those too
 static String codesNote;
+static bool noteWarn = false;   // the note above is a warning, not good news (colour)
+static bool noteRefusal = false;  // "The car is moving" is up: it goes when the tab is left,
+static String noteBefore;         // and the note it covered comes back
+static bool warnBefore = false;
 static bool codesShort = false;  // the adapter did not pass on all of them
 
 // CODES page views
@@ -1201,6 +1386,17 @@ struct FreezeFrame {
   uint16_t rpm;
   int16_t coolF, iatF;
 };
+
+// A freeze frame field the vehicle did not report (the frame exists, but not that PID):
+// values no real reading can take, so they cannot be confused with a 0. Saved frames from
+// before these existed keep their 0s and read as 0.
+static const uint8_t FF_U8_NONE = 0xFF;
+static const int8_t FF_I8_NONE = 127;      // trims live in -100..+100
+static const uint16_t FF_U16_NONE = 0xFFFF;
+static const int16_t FF_I16_NONE = 0x7FFF;  // temperatures live below this
+// One freeze frame field for the screen ("--" when not reported) and for the JSON (null).
+static String ffText(long v, long none) { return v == none ? "--" : String(v); }
+static String ffJson(long v, long none) { return v == none ? "null" : String(v); }
 
 struct HistEntry {
   char code[6];
@@ -1241,7 +1437,38 @@ static HistEntry *histFind(const char *code) {
   return nullptr;
 }
 
-// Count this power-up as a new drive for the vehicle (once per power-up).
+// Drive counters are uint16: clamp instead of wrapping when two histories merge.
+static uint16_t clampDrive(unsigned long v) { return v > 0xFFFFUL ? 0xFFFFUL : (uint16_t)v; }
+
+// ---- drive dates: the CYD has no clock, so dates are added by hand on the web page.
+// Per vehicle, NVS key "dd_<tag>": {drive, day} pairs sorted by drive, day = days since 2000-01-01.
+struct DriveDate {
+  uint16_t drive, day;
+};
+static const int DD_MAX = 120;
+static DriveDate ddBuf[DD_MAX];
+static DriveDate ddMerge[DD_MAX];  // scratch: merging the no-VIN adoption's dates (histAdoptNoVin)
+
+static int ddLoad(const String &tag, DriveDate *out) {
+  String key = "dd_" + tag;
+  size_t len = prefs.getBytesLength(key.c_str());
+  if (len == 0 || len % sizeof(DriveDate) || len > sizeof(DriveDate) * DD_MAX) return 0;
+  prefs.getBytes(key.c_str(), out, len);
+  return len / sizeof(DriveDate);
+}
+
+static void ddSave(const String &tag, const DriveDate *dd, int n) {
+  String key = "dd_" + tag;
+  if (n == 0) prefs.remove(key.c_str());
+  else prefs.putBytes(key.c_str(), dd, n * sizeof(DriveDate));
+}
+
+static int ddFind(const DriveDate *dd, int n, unsigned drive) {
+  for (int i = 0; i < n; i++)
+    if (dd[i].drive == drive) return dd[i].day;
+  return -1;
+}
+
 // v0.5.3 and older misread J1850 VINs (frame headers read as letters), giving tags like
 // "6I6820I9" for a real tail "6820xxx9...": c9 I c10 c11 c12 c13 I c14. Move that history
 // (and its drive count) to the real VIN once it is read correctly.
@@ -1261,32 +1488,111 @@ static void histAdoptMisreadVin() {
   if (oldDrives > prefs.getUShort(newKey.c_str(), 0)) prefs.putUShort(newKey.c_str(), oldDrives);
   prefs.remove(oldKey.c_str());
   prefs.remove(("vn_" + bad).c_str());
+  // The dates go with the entries: the misread tag's drive dates move to the real VIN
+  // when the VIN has none of its own (the drive numbers are the same - no offset here).
+  if (!ddLoad(vehTag, ddBuf)) {
+    int nd = ddLoad(bad, ddBuf);
+    if (nd) ddSave(vehTag, ddBuf, nd);
+    prefs.remove(("dd_" + bad).c_str());
+  }
   histSave();
   Serial.printf("History moved from misread VIN tag %s to %s\n", bad.c_str(), vehTag.c_str());
 }
 
-// Codes saved before the VIN could be read are filed under the profile's name: move them to the VIN.
+// Codes saved before the VIN could be read are filed under the profile's name. Once the
+// VIN is read, move them to it: the drives they were counted on become drives of the
+// VIN's own counter (offset by however many the VIN already had), entries for the same
+// code merge, and the no-VIN keys go away. The NVS layouts do not change - only which
+// keys hold what.
 static void histAdoptNoVin() {
   if (vin.length() != 17 || !isHonda()) return;
-  String oldKey = String("dv_") + profile->id;
+  String oldTag = String(profile->id);
+  if (oldTag == vehTag) return;
+  String oldKey = "dv_" + oldTag, newKey = "dv_" + vehTag;
+  uint16_t base = prefs.getUShort(newKey.c_str(), 0);
   uint16_t n = prefs.getUShort(oldKey.c_str(), 0);
   if (!n) return;
-  for (int i = 0; i < histCount; i++)
-    if (strcmp(hist[i].veh, profile->id) == 0) strlcpy(hist[i].veh, vehTag.c_str(), sizeof(hist[i].veh));
-  String key = "dv_" + vehTag;
-  if (n > prefs.getUShort(key.c_str(), 0)) prefs.putUShort(key.c_str(), n);
-  prefs.remove(oldKey.c_str());
+  for (int i = 0; i < histCount;) {
+    if (strcmp(hist[i].veh, oldTag.c_str()) != 0) {
+      i++;
+      continue;
+    }
+    HistEntry &e = hist[i];
+    HistEntry *m = nullptr;  // an entry for the same code already under the VIN
+    for (int k = 0; k < histCount; k++)
+      if (k != i && strcmp(hist[k].veh, vehTag.c_str()) == 0 && strcmp(hist[k].code, e.code) == 0) {
+        m = &hist[k];
+        break;
+      }
+    if (m) {
+      // Merge: the later sighting keeps its status, flags and freeze frame; the earlier
+      // one keeps its first-seen drive; the drives add up. The two counters count
+      // different drives: the no-VIN ones are taken to follow the VIN car's last one, and
+      // the base offset puts them past it on the number line, so the higher lastDrive is
+      // the later sighting. firstDrive is the earlier of the two first-seen drives.
+      uint16_t eFirst = clampDrive((unsigned)e.firstDrive + base);
+      uint16_t eLast = clampDrive((unsigned)e.lastDrive + base);
+      bool eLater = eLast >= m->lastDrive;
+      m->firstDrive = eFirst < m->firstDrive ? eFirst : m->firstDrive;
+      m->drives = clampDrive((unsigned)m->drives + (unsigned)e.drives);
+      if (eLater) {
+        m->lastDrive = eLast;
+        m->flags = e.flags;
+        if (e.clearedDrive) m->clearedDrive = clampDrive((unsigned)e.clearedDrive + base);
+        if (e.ff.valid) m->ff = e.ff;
+      }
+      hist[i] = hist[--histCount];  // the merged entry is gone
+    } else {
+      // No clash: the entry moves to the VIN, its drives offset onto the VIN's counter.
+      e.firstDrive = clampDrive((unsigned)e.firstDrive + base);
+      e.lastDrive = clampDrive((unsigned)e.lastDrive + base);
+      if (e.clearedDrive) e.clearedDrive = clampDrive((unsigned)e.clearedDrive + base);
+      strlcpy(e.veh, vehTag.c_str(), sizeof(e.veh));
+      i++;
+    }
+  }
+  // Saved in this order so that losing power in between loses nothing: until the new drive
+  // count is written, the next start does the rest again with the same offset.
   histSave();
+  // Drive dates follow: the no-VIN tag's drives become base+1..base+n of the VIN's. The
+  // two lists do not overlap (the offset puts them past the VIN's own); over DD_MAX in
+  // total, the newest drives are the ones kept.
+  DriveDate a[DD_MAX], b[DD_MAX];
+  int na = ddLoad(vehTag, a), nb = ddLoad(oldTag, b);
+  for (int t = 0; t < nb; t++) b[t].drive = clampDrive((unsigned)b[t].drive + base);
+  int iA = 0, iB = 0, out = 0;
+  int skip = na + nb > DD_MAX ? na + nb - DD_MAX : 0;
+  while ((iA < na || iB < nb) && out < DD_MAX) {
+    bool aTurn = iB >= nb || (iA < na && a[iA].drive <= b[iB].drive);
+    if (aTurn) {
+      if (skip) iA++, skip--;
+      else ddMerge[out++] = a[iA++];
+    } else {
+      if (skip) iB++, skip--;
+      else ddMerge[out++] = b[iB++];
+    }
+  }
+  ddSave(vehTag, ddMerge, out);
+  prefs.remove(("dd_" + oldTag).c_str());
+  prefs.putUShort(newKey.c_str(), clampDrive((unsigned)base + n));
+  prefs.remove(("vn_" + oldTag).c_str());
+  prefs.remove(oldKey.c_str());  // last: while it is there, the next start finishes the job
+  Serial.printf("History moved from no-VIN tag %s to %s (drives offset by %u)\n", oldTag.c_str(), vehTag.c_str(), base);
 }
 
+// Count this power-up as a new drive for the vehicle (once per power-up).
 static void histStartDrive() {
   vehTag = vin.length() == 17 ? vin.substring(9) : String(profile->id);
   if (driveCountedFor == vehTag) return;
+  // This power-up was already counted under the no-VIN tag (the VIN arrived late in the
+  // same power-up): the drive it counted is that drive - not a second one.
+  bool countedNoVin = vin.length() == 17 && isHonda() && driveCountedFor == String(profile->id);
   histAdoptMisreadVin();
   histAdoptNoVin();
   String key = "dv_" + vehTag;
   prefs.putString(("vn_" + vehTag).c_str(), (vinYear ? String(vinYear) + " " : String("")) + profile->name);
   currentDrive = prefs.getUShort(key.c_str(), 0) + 1;
+  if (countedNoVin) currentDrive = prefs.getUShort(key.c_str(), 0);  // histAdoptNoVin just wrote base+n
   prefs.putUShort(key.c_str(), currentDrive);
   driveCountedFor = vehTag;
   Serial.printf("Vehicle %s, drive %u\n", vehTag.c_str(), currentDrive);
@@ -1316,7 +1622,9 @@ static void histRecord(const char *code, bool pending, const FreezeFrame *ff) {
 
 static void histMarkCleared() {
   for (int i = 0; i < histCount; i++)
-    if (vehTag == hist[i].veh) {
+    // Entries already marked cleared or gone keep their own ended-drive: a clear is not
+    // the moment they went away.
+    if (vehTag == hist[i].veh && !(hist[i].flags & (HF_CLEARED | HF_GONE))) {
       hist[i].flags |= HF_CLEARED;
       hist[i].clearedDrive = currentDrive;
     }
@@ -1781,6 +2089,19 @@ static void detectVehicle(char protocolChar) {
 
 // Supported-PID bitmaps (Mode 01 PID 00, 20, 40). Every module that answers is OR-ed in.
 // Replies: "41 <base> b1 b2 b3 b4" per module, back to back (see payloadBytes).
+// A question the car has shown it can answer, asked up to three times: setups often start just
+// before cranking, and one reply lost there would switch things off until the next setup.
+static int8_t askAgain(const char *cmd) {
+  String head = String("41") + (cmd + 2);  // a reply without it is garbled, not an answer
+  int8_t s = ELM_NO_DATA;
+  for (int i = 0; i < 3; i++) {
+    if (i) delay(400);
+    s = elm.sendCommand_Blocking(cmd);
+    if (s == ELM_SUCCESS && strstr(elm.payload, head.c_str())) break;
+  }
+  return s;
+}
+
 static void readSupportedPids() {
   memset(pidSup, 0, sizeof(pidSup));
   pidMapKnown = false;
@@ -1788,7 +2109,7 @@ static void readSupportedPids() {
     if (base && !pidBit(base)) break;  // PID 20 / 40 = "the next range is supported"
     char cmd[6];
     snprintf(cmd, sizeof(cmd), "01%02X", base);
-    if (elm.sendCommand_Blocking(cmd) != ELM_SUCCESS) break;
+    if ((base ? askAgain(cmd) : elm.sendCommand_Blocking(cmd)) != ELM_SUCCESS) break;
     uint8_t b[64];
     int n = payloadBytes(elm.payload, b, sizeof(b));
     bool got = false;
@@ -1945,6 +2266,11 @@ static bool ffQuery(uint8_t pid, uint8_t *data, int need) {
 // Reads the freeze frame. Sets ffCode to the code that caused it ("" if none).
 static bool readFreezeFrame(FreezeFrame &ff, char ffCode[6]) {
   memset(&ff, 0, sizeof(ff));
+  // Fields the vehicle does not report stay marked as not reported, not as 0.
+  ff.mph = ff.load = FF_U8_NONE;
+  ff.stft = ff.ltft = FF_I8_NONE;
+  ff.rpm = FF_U16_NONE;
+  ff.coolF = ff.iatF = FF_I16_NONE;
   ffCode[0] = 0;
   uint8_t d[2];
   if (!ffQuery(0x02, d, 2) || (d[0] == 0 && d[1] == 0)) return false;
@@ -1965,6 +2291,23 @@ static bool readFreezeFrame(FreezeFrame &ff, char ffCode[6]) {
 // show = draw the "Reading" message and the result (CODES page); false when it runs by
 // itself after connecting.
 static void readCodes(bool show = true) {
+  noteRefusal = false;
+  if (!protoKnown) {
+    // ATDPN never named a protocol this connection: a read would ask questions in a
+    // guessed layout and record what is not there. Say why, and stop - nothing recorded,
+    // nothing marked gone. codesRead so the page shows the note, not "Tap READ".
+    dtcCount = 0;
+    codesError = true;
+    codesRead = true;
+    codeAlert = 0;
+    codesNote = "Protocol unknown. Tap RECONNECT on LINK.";
+    noteWarn = true;
+    if (show) {
+      codesView = CV_CURRENT;
+      drawCodesPage();
+    }
+    return;
+  }
   if (show) {
     tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
     tft.setTextDatum(MC_DATUM);
@@ -1979,6 +2322,7 @@ static void readCodes(bool show = true) {
   dtcRepeats = 0;
   codesError = codesShort = false;
   codesNote = "";
+  noteWarn = false;
   bool storedReadOk = true, pendingReadOk = false;
 
   // Mode 01 PID 01: check engine light + number of stored codes (per module). The ELM327
@@ -2027,7 +2371,7 @@ static void readCodes(bool show = true) {
       // Not left to the count check below: that needs the 0101 reply, which can fail too.
       pendingReadOk = false;
       codesShort = true;
-      codesNote = "Stored codes not read. Try engine running.";
+      codesNote = "Stored codes not fully read. Try engine on.";
     }
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
@@ -2051,7 +2395,15 @@ static void readCodes(bool show = true) {
     bool gone = pendingReadOk && histMarkGone();
     if (dtcCount || gone) histSave();
     codeAlert = (anyStored || milState == 1) ? 2 : (dtcCount ? 1 : 0);  // same rule as monitorStep
-    lastCodeCount = (uint8_t)nStored;
+    // What the once-a-minute monitor read compares against: the list on screen and the
+    // vehicle now agree, so the page is not stale (monitorStep sets it again on change).
+    // Summed/ORed across every module's reply, same combination as rdMon - a module that
+    // answers first with a clean 0101 no longer hides the one that lit its MIL.
+    if (milState >= 0) {
+      monMil = (milState == 1);
+      lastCodeCount = milCount;
+      codesStale = false;
+    }
   }
   codesRead = true;
   if (show) {
@@ -2061,6 +2413,14 @@ static void readCodes(bool show = true) {
 }
 
 static void clearCodes() {
+  noteRefusal = false;
+  if (!protoKnown) {  // a clear in a guessed layout could erase the wrong things: refuse
+    codesNote = "Protocol unknown. Tap RECONNECT on LINK.";
+    noteWarn = true;
+    codesView = CV_CURRENT;
+    drawCodesPage();
+    return;
+  }
   tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(C_ACCENT, C_BG);
@@ -2074,6 +2434,7 @@ static void clearCodes() {
     readCodes();        // show what is left
     codesNote = codesError || codesShort ? "Cleared, but not fully read back. Tap READ."
                                          : "Codes cleared. History keeps a record.";
+    noteWarn = codesError || codesShort;
   } else {
     codesRead = true;
     codesError = true;
@@ -2169,11 +2530,18 @@ static void drawCodesCurrent() {
     tft.setTextDatum(TL_DATUM);
     y += 22;
     if (codesNote.length()) {
-      tft.setTextColor(codesError || codesShort ? C_WARN : C_GOOD, C_BG);
+      tft.setTextColor(noteWarn || codesError || codesShort ? C_WARN : C_GOOD, C_BG);
       drawFit(codesNote, 8, y, 2, W - 16);
       y += 20;
     }
-    if (dtcCount == 0 && !codesError && !codesShort) {
+    if (codesStale) {
+      // The once-a-minute monitor read saw the light or the code count change: this list
+      // is from before that. Never "No trouble codes" on a stale list.
+      tft.setTextColor(C_WARN, C_BG);
+      drawFit("Codes changed. Tap READ.", 8, y, 2, W - 16);
+      y += 20;
+    }
+    if (dtcCount == 0 && !codesError && !codesShort && !codesStale) {
       tft.setTextColor(C_GOOD, C_BG);
       tft.drawString("No trouble codes", W / 2 - tft.textWidth("No trouble codes", 4) / 2, y + 20, 4);
     } else if (dtcCount) {
@@ -2275,13 +2643,16 @@ static void drawCodeDetail() {
     tft.drawString("Freeze frame (when the code set):", 8, y, 2);
     y += 17;
     tft.setTextColor(C_TEXT, C_BG);
-    tft.drawString(String(f.rpm) + " rpm", 8, y, 2);
-    tft.drawString(String(f.mph) + " mph", 112, y, 2);
-    tft.drawString(String("Coolant ") + f.coolF + " F", 200, y, 2);
+    tft.drawString(ffText(f.rpm, FF_U16_NONE) + " rpm", 8, y, 2);
+    tft.drawString(ffText(f.mph, FF_U8_NONE) + " mph", 112, y, 2);
+    tft.drawString(String("Coolant ") + ffText(f.coolF, FF_I16_NONE) + " F", 200, y, 2);
     y += 17;
-    tft.drawString(String("Load ") + f.load + "%", 8, y, 2);
-    tft.drawString(String("Trim ") + (f.stft > 0 ? "+" : "") + f.stft + "/" + (f.ltft > 0 ? "+" : "") + f.ltft, 112, y, 2);
-    tft.drawString(String("Intake ") + f.iatF + " F", 200, y, 2);
+    tft.drawString(String("Load ") + ffText(f.load, FF_U8_NONE) + "%", 8, y, 2);
+    String stft = ffText(f.stft, FF_I8_NONE), ltft = ffText(f.ltft, FF_I8_NONE);
+    tft.drawString(String("Trim ") + (f.stft != FF_I8_NONE && f.stft > 0 ? "+" : "") + stft + "/" +
+                       (f.ltft != FF_I8_NONE && f.ltft > 0 ? "+" : "") + ltft,
+                   112, y, 2);
+    tft.drawString(String("Intake ") + ffText(f.iatF, FF_I16_NONE) + " F", 200, y, 2);
   } else if (y < 180) {
     tft.setTextColor(C_EDGE, C_BG);
     tft.drawString("No freeze frame for this code.", 8, y, 2);
@@ -2331,6 +2702,15 @@ static void drawCodesPage() {
 static void codesTap(int x, int y) {
   switch (codesView) {
     case CV_CURRENT:
+      // The setup never got an answer from the car: READ / CLEAR would ask questions it
+      // cannot have answered. Set up again first - letting any query in flight finish
+      // first, which may itself move the state on (a setup or a connect), then stop.
+      if (initIncomplete && (hit(B3[0], x, y) || hit(B3[2], x, y))) {
+        finishPending();
+        if (state != ST_RUN) return;
+        enterInit();
+        break;
+      }
       if (hit(B3[0], x, y)) readCodes();
       else if (hit(B3[1], x, y)) {
         codesView = CV_HISTORY;
@@ -2364,8 +2744,20 @@ static void codesTap(int x, int y) {
       return;
     case CV_CONFIRM_CLEAR:
       if (hit(BTN_CONFIRM, x, y)) {
+        if (initIncomplete) {  // never clear while the setup did not complete
+          finishPending();
+          if (state != ST_RUN) return;
+          enterInit();
+          return;
+        }
         if (pids[P_SPD].valid && pids[P_SPD].value > 3) {  // never clear while rolling
+          if (!noteRefusal) {
+            noteBefore = codesNote;
+            warnBefore = noteWarn;
+          }
+          noteRefusal = true;
           codesNote = "The car is moving. Stop first, then clear.";
+          noteWarn = true;  // this is a refusal, not good news
           codesView = CV_CURRENT;
           drawCodesPage();
           return;
@@ -2580,7 +2972,9 @@ static void adjustVolts() {
 
 // The estimated MPG reads high or low next to the pump: correct it. Two fill-ups: at the
 // first one, RESET TRIP; drive as usual; at the second, enter the MPG you got. The factor
-// is saved and applied to both MPG tiles.
+// is saved and applied to both MPG tiles. Filed under tripCarLoaded, not the profile: at the
+// pump the key is off, and a setup without the car leaves the profile on its default while
+// the trip is still that of the car that was driven.
 static void calibrateMpg() {
   finishPending();
   if (!trip.ready()) {
@@ -2616,8 +3010,8 @@ static void calibrateMpg() {
     if (i == 4) {        // RESET TRIP: do it at the fill-up you start from
       trip.reset();
       tripSavedMiles = 0;
-      prefs.remove((String("tmi_") + profile->id).c_str());
-      prefs.remove((String("tga_") + profile->id).c_str());
+      prefs.remove((String("tmi_") + tripCarLoaded).c_str());
+      prefs.remove((String("tga_") + tripCarLoaded).c_str());
       mpgShown[0] = mpgShown[1] = "";
       return;
     }
@@ -2629,19 +3023,19 @@ static void calibrateMpg() {
     showMessage("Trip too short", "Drive a tank's worth before", "calibrating. Trip reset.");
     trip.reset();
     tripSavedMiles = 0;
-    prefs.remove((String("tmi_") + profile->id).c_str());
-    prefs.remove((String("tga_") + profile->id).c_str());
+    prefs.remove((String("tmi_") + tripCarLoaded).c_str());
+    prefs.remove((String("tga_") + tripCarLoaded).c_str());
     mpgShown[0] = mpgShown[1] = "";
     holdMessage();
     return;
   }
   mpgFactor = constrain(actual / raw, 0.5f, 2.0f);
-  prefs.putUShort((String("mpgf_") + profile->id).c_str(), lroundf(mpgFactor * 10000));
+  prefs.putUShort((String("mpgf_") + tripCarLoaded).c_str(), lroundf(mpgFactor * 10000));
   Serial.printf("MPG calibrated x%.3f\n", mpgFactor);
   trip.reset();  // calibration done: the tank it measured is behind us
   tripSavedMiles = 0;
-  prefs.remove((String("tmi_") + profile->id).c_str());
-  prefs.remove((String("tga_") + profile->id).c_str());
+  prefs.remove((String("tmi_") + tripCarLoaded).c_str());
+  prefs.remove((String("tga_") + tripCarLoaded).c_str());
   showMessage("MPG calibrated", String("Factor x") + String(mpgFactor, 3), "Trip reset for the next tank.");
   holdMessage();
 }
@@ -2997,7 +3391,8 @@ static const char *protocolName(char c) {
 // Ask for PID 42 outright: the Element answers it (14.55 V) although it was not taken from its list.
 static bool carReportsVolts() {
   uint8_t b[16];
-  if (elm.sendCommand_Blocking("0142") != ELM_SUCCESS) return false;
+  bool listed = pidMapKnown && pidSupported(0x42);
+  if ((listed ? askAgain("0142") : elm.sendCommand_Blocking("0142")) != ELM_SUCCESS) return false;
   int n = payloadBytes(elm.payload, b, sizeof(b));
   if (n < 4 || b[0] != 0x41 || b[1] != 0x42) return false;
   float v = (b[2] << 8 | b[3]) / 1000.0f;
@@ -3021,8 +3416,44 @@ static void loadTripForCar() {
   mpgFactor = prefs.getUShort((String("mpgf_") + profile->id).c_str(), 10000) / 10000.0f;
 }
 
+// The first reading got through after a setup that ran without the vehicle (tryInit went
+// to ST_RUN on an unknown protocol or PID map): set up again, a few times in a row. After
+// that the car answers but the setup will not complete - count the drive, read what can
+// be read, and say on the CODES page why it is thin.
+static void retryIncompleteSetup() {
+  if (initRetries < INIT_MAX_RETRIES) {
+    initRetries++;
+    enterInit();
+    return;
+  }
+  loadTripForCar();
+  histStartDrive();
+  if (protoKnown) {
+    readCodes(false);  // only the PID map was missing: the codes can be read
+  } else {
+    // No protocol named either: a read would record codes in a guessed layout. Leave the
+    // list alone and say why (readCodes refuses on its own too - see there).
+    dtcCount = 0;
+    codesError = true;
+    codesRead = true;
+    codeAlert = 0;
+    codesNote = "Protocol unknown. Tap RECONNECT on LINK.";
+    noteWarn = true;
+  }
+  drawPage();  // no setup follows that would do it: show the codes (or the note) and the tab colour
+}
+
 static void tryInit() {
-  if (elm.payload) { free(elm.payload); elm.payload = nullptr; }  // begin() mallocs it again; no leak per retry
+  // A link lost mid-query leaves the library's query state machine waiting for an answer
+  // that will never come - and that state is private, begin() does not reset it, so the
+  // first read of the new session would swallow its reply instead of asking. Rebuild the
+  // object: the destructor frees the payload, begin() mallocs it again.
+  elm.~ELM327();
+  new (&elm) ELM327();
+  elm.payload = nullptr;  // the destructor frees but does not null: an early return below
+                          // would leave the freed pointer for the next tryInit to free twice
+  voltQueryPending = false;  // the query this waited for died with the old link / object:
+                             // the next read must send its own command, not wait for a reply
   if (!SerialBT.connected()) {
     if (connPending >= 0) {  // the link came up and the adapter dropped it before answering: that step failed
       connPending = -1;
@@ -3097,6 +3528,7 @@ static void tryInit() {
     dpn = again;
   }
   char pc = dpn.length() ? dpn[dpn.length() - 1] : '?';
+  protoKnown = pc >= '1' && pc <= '9';  // the adapter named a real protocol (see readCodes)
   isCan = pc >= '6' && pc <= '9';
   protoText = String(protocolName(pc));
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
@@ -3107,19 +3539,42 @@ static void tryInit() {
   readSupportedPids();
   identifyWithoutVin();
   detectDiesel();
-  loadTripForCar();  // the profile is settled now: VIN, PID-map match or the user's choice
   ecuVolts = carReportsVolts();
-  histStartDrive();
-  // Check for codes once per connection, so the history builds up without tapping READ.
-  showMessage("Talking to the vehicle", "Checking for trouble codes...", profile->name);
-  readCodes(false);
+  ecuVoltMisses = 0;  // a new setup: the misses on PID 42 start over
+  voltSilentMisses = 0;
+  voltMissOkAt = 0;
+  bool complete = pc >= '1' && pc <= '9' && pidMapKnown;
+  if (complete) {
+    initIncomplete = false;
+    initRetries = 0;
+    loadTripForCar();  // the profile is settled now: VIN, PID-map match or the user's choice
+    histStartDrive();
+    // Check for codes once per connection, so the history builds up without tapping READ.
+    showMessage("Talking to the vehicle", "Checking for trouble codes...", profile->name);
+    readCodes(false);
+  } else {
+    // Nothing the vehicle said could be trusted (no protocol, or no PID map): run the
+    // gauges on the defaults, and set up again on the first reading that gets through
+    // (pollStep). The trip, the drive counter and the codes wait for a setup that works.
+    initIncomplete = true;
+    // The last list read is from a car that did not answer this setup: clear it off the
+    // CODES page rather than leave it looking current.
+    dtcCount = 0;
+    codesRead = false;
+    codesError = codesShort = codesStale = false;
+    codesNote = "";
+    noteWarn = noteRefusal = false;
+    milState = -1;
+    codeAlert = 0;
+    codesView = CV_CURRENT;
+  }
   resetPids();
   nextTransAt = 0;
   longUsed = false;
-  lastEcuOk = millis();
+  if (complete) lastEcuOk = millis();  // a setup the vehicle never answered is not a good link
   ecuNoAnswer = false;
   timeoutsInRow = 0;
-  if (pc >= '1' && pc <= '9' && pidMapKnown) {  // remember the protocol that worked: skip the search next time
+  if (complete) {  // remember the protocol that worked: skip the search next time
     lastProto = pc;
     prefs.putUChar("proto", pc);
   }
@@ -3248,34 +3703,6 @@ static String drivesText(unsigned n) {
   return String(n) + (n == 1 ? " drive" : " drives");
 }
 
-// ---- drive dates: the CYD has no clock, so dates are added by hand on the web page.
-// Per vehicle, NVS key "dd_<tag>": {drive, day} pairs sorted by drive, day = days since 2000-01-01.
-struct DriveDate {
-  uint16_t drive, day;
-};
-static const int DD_MAX = 120;
-static DriveDate ddBuf[DD_MAX];
-
-static int ddLoad(const String &tag, DriveDate *out) {
-  String key = "dd_" + tag;
-  size_t len = prefs.getBytesLength(key.c_str());
-  if (len == 0 || len % sizeof(DriveDate) || len > sizeof(DriveDate) * DD_MAX) return 0;
-  prefs.getBytes(key.c_str(), out, len);
-  return len / sizeof(DriveDate);
-}
-
-static void ddSave(const String &tag, const DriveDate *dd, int n) {
-  String key = "dd_" + tag;
-  if (n == 0) prefs.remove(key.c_str());
-  else prefs.putBytes(key.c_str(), dd, n * sizeof(DriveDate));
-}
-
-static int ddFind(const DriveDate *dd, int n, unsigned drive) {
-  for (int i = 0; i < n; i++)
-    if (dd[i].drive == drive) return dd[i].day;
-  return -1;
-}
-
 // Gregorian date <-> days since 2000-01-01 (H. Hinnant's algorithms)
 static long daysFromCivil(int y, unsigned m, unsigned d) {
   y -= m <= 2;
@@ -3366,8 +3793,11 @@ static void handleRoot() {
       const char *tip = hondaTip(e.code, honda);
       if (tip) h += String("<div class='ff'>") + htmlEscape(tip) + "</div>";
       if (e.ff.valid)
-        h += String("<div class='ff'>Freeze frame: ") + e.ff.rpm + " rpm, " + e.ff.mph + " mph, coolant " + e.ff.coolF +
-             " F, intake " + e.ff.iatF + " F, load " + e.ff.load + "%, trims " + e.ff.stft + "/" + e.ff.ltft + "%</div>";
+        // Same sentinels as the screen (ffText): a field the freeze frame did not carry
+        // shows "--", not the raw 255 / 127 / 65535 / 32767.
+        h += String("<div class='ff'>Freeze frame: ") + ffText(e.ff.rpm, FF_U16_NONE) + " rpm, " + ffText(e.ff.mph, FF_U8_NONE) +
+             " mph, coolant " + ffText(e.ff.coolF, FF_I16_NONE) + " F, intake " + ffText(e.ff.iatF, FF_I16_NONE) + " F, load " +
+             ffText(e.ff.load, FF_U8_NONE) + "%, trims " + ffText(e.ff.stft, FF_I8_NONE) + "/" + ffText(e.ff.ltft, FF_I8_NONE) + "%</div>";
       h += String("</td><td class='") + cls + "'>" + status + "</td><td>" + e.drives + (e.drives == 1 ? " drive" : " drives") +
            "<div class='ff'>first " + driveRef(e.firstDrive, ddBuf, nd) + "<br>last " + driveRef(e.lastDrive, ddBuf, nd) +
            "</div></td></tr>";
@@ -3467,9 +3897,13 @@ static void handleJson() {
     if ((day = ddFind(ddBuf, nd, e.lastDrive)) >= 0) j += ",\"lastDate\":\"" + isoDate(day) + "\"";
     if ((e.flags & (HF_CLEARED | HF_GONE)) && (day = ddFind(ddBuf, nd, e.clearedDrive)) >= 0)
       j += ",\"endedDate\":\"" + isoDate(day) + "\"";
-    if (e.ff.valid)
-      j += String(",\"freezeFrame\":{\"rpm\":") + e.ff.rpm + ",\"mph\":" + e.ff.mph + ",\"coolantF\":" + e.ff.coolF +
-           ",\"intakeF\":" + e.ff.iatF + ",\"load\":" + e.ff.load + ",\"stft\":" + e.ff.stft + ",\"ltft\":" + e.ff.ltft + "}";
+    if (e.ff.valid) {
+      const FreezeFrame &f = e.ff;
+      j += String(",\"freezeFrame\":{\"rpm\":") + ffJson(f.rpm, FF_U16_NONE) + ",\"mph\":" + ffJson(f.mph, FF_U8_NONE) +
+           ",\"coolantF\":" + ffJson(f.coolF, FF_I16_NONE) + ",\"intakeF\":" + ffJson(f.iatF, FF_I16_NONE) +
+           ",\"load\":" + ffJson(f.load, FF_U8_NONE) + ",\"stft\":" + ffJson(f.stft, FF_I8_NONE) +
+           ",\"ltft\":" + ffJson(f.ltft, FF_I8_NONE) + "}";
+    }
     j += "}";
   }
   j += "]";
@@ -4090,6 +4524,13 @@ static void homeLoop() {
   // while the upload runs - that is what hung honda.15's updates.
   if (homeWifiUp) {
     web.handleClient();
+    // An update that never opened (Update.begin() refused - no room, wrong mode): onStart()
+    // has already run, so without this the home screen would sit on "Updating firmware"
+    // until the idle watchdog fired, and PREVIOUS would stay disabled the whole time.
+    if (homeOtaRunning && !Update.isRunning()) {
+      homeOtaRunning = false;
+      drawHome();
+    }
     if (!homeOtaRunning && st != WL_CONNECTED) {
       // The router rebooted or the CYD moved: say so and wait. A tap on WIFI retries.
       homeWifiUp = false;
@@ -4201,8 +4642,17 @@ static void handleTap(int x, int y) {
     if (hit(TABS[i], x, y)) {
       if ((int)page != i) {
         page = (Page)i;
+        if (noteRefusal) {  // "The car is moving" was about that moment; the note before it still holds
+          noteRefusal = false;
+          codesNote = noteBefore;
+          noteWarn = warnBefore;
+        }
         codesView = CV_CURRENT;
         drawPage();
+        // The list was read before the vehicle's light / code count changed: read again
+        // rather than show a list that no longer matches. Not while the setup did not
+        // complete: that read would ask questions the vehicle cannot have answered.
+        if (i == (int)PG_CODES && codesStale && !initIncomplete) readCodes();
       }
       return;
     }
@@ -4216,6 +4666,7 @@ static void handleTap(int x, int y) {
     if (hit(BTN_RECONNECT, x, y)) {
       finishPending();
       SerialBT.disconnect();
+      initRetries = 0;  // a new connection gets a fresh set of setup tries
       state = ST_CONNECT;
       nextAttempt = 0;
     } else if (hit(BTN_NEWADAPTER, x, y)) {
@@ -4223,9 +4674,12 @@ static void handleTap(int x, int y) {
       enterPick();
     } else if (hit(ROW_VEHICLE, x, y) && !vin.length()) {
       finishPending();
+      if (state != ST_RUN) return;  // that was the car's first answer: the setup asks by itself
       askWhichCar(30000);
-      loadTripForCar();  // the choice may have changed the profile: its trip is the one to keep
-      histStartDrive();
+      if (!initIncomplete) {  // else the setup that follows the car's first answer does both
+        loadTripForCar();     // the choice may have changed the profile: its trip is the one to keep
+        histStartDrive();
+      }
       resetPids();
       drawPage();
     } else if (hit(ROW_VIN, x, y)) {
@@ -4349,7 +4803,9 @@ void loop() {
       if (!SerialBT.connected()) {
         Serial.println("Bluetooth link lost");
         curPid = -1;
+        voltQueryPending = false;  // the query in flight died with the link
         invalidateAll();
+        initRetries = 0;  // a new connection gets a fresh set of setup tries
         state = ST_CONNECT;
         nextAttempt = millis() + 1000;
         showMessage("Link lost", "Reconnecting to the adapter...", "", C_WARN);

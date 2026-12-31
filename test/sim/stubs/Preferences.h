@@ -3,6 +3,8 @@
 // NVS with namespaces, as on hardware: one store keyed by "namespace\x1fkey", so two
 // Preferences objects opened with different namespaces never see each other's keys -
 // which is what makes a wrong-namespace read/write detectable in the tests.
+inline int simNvsLeft = -1;  // >= 0: the power fails after this many more writes / removes
+inline bool simNvsDead() { return simNvsLeft == 0 || (simNvsLeft > 0 && simNvsLeft-- == 0); }
 inline int simNvsPuts = 0;  // writes seen by the tests (the force-write checks)
 struct Preferences {
   std::string ns;
@@ -22,9 +24,10 @@ struct Preferences {
     chk(k);
     return ns + "\x1f" + k;
   }
-  void remove(const char *k) { store().erase(key(k)); }
+  void remove(const char *k) { if (!simNvsDead()) store().erase(key(k)); }
   size_t putBytes(const char *k, const void *p, size_t n) {
     chk(k);
+    if (simNvsDead()) return 0;
     simNvsPuts++;
     store()[key(k)] = std::string((const char *)p, n);
     return n;

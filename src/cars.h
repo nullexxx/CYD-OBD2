@@ -91,7 +91,7 @@ static float calcMpg(float mph, float airGps) {
   return mpg > 99 ? 99 : mpg;
 }
 
-// Running average since the CYD was switched on.
+// Running average, kept per car across power cycles (the CYD is unplugged between drives).
 struct Trip {
   double miles = 0, gallons = 0;
   uint32_t last = 0;
