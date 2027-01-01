@@ -1187,7 +1187,9 @@ int main() {
         "the first fails: the next saved network is tried (" + std::to_string(simWifi.connects.size()) + " tries)");
   simWifi.status = WL_NO_SSID_AVAIL;
   run(2000);
-  check(simWifi.connects.size() == 3 && simWifi.connects[2] == "HiddenNet",
+  check(simWifi.connects.size() == 3 && simWifi.connects[2] == "WeakNet", "a network that is not found gets a second look");
+  run(2000);
+  check(simWifi.connects.size() == 4 && simWifi.connects[3] == "HiddenNet",
         "the unseen one goes last, not first");
   simWifi.status = WL_CONNECT_FAILED;
   run(2000);
@@ -1257,6 +1259,29 @@ int main() {
   tap(160, 218);  // WIFI: retry
   check(simWifi.connects.size() >= 1 && simWifi.connects[0] == "HomeWiFi", "WIFI tap retries the saved network");
 
+  // ---- one saved network, missed by the first look at the air: the round does not end there
+  for (int there = 0; there < 2; there++) {
+    portalNvsClear();
+    portalPrefs.putUChar("n", 1);
+    portalPrefs.putString("s0", "HomeNet"); portalPrefs.putString("p0", "pw0");
+    homeWifiUp = false; portalActive = false; portalRoundFailed = false;
+    simWifi.status = WL_DISCONNECTED; portalLastStatus = WL_DISCONNECTED;
+    simWifi.connects.clear();
+    portalLoadSaved();
+    portalBeginRound();
+    simWifi.status = WL_NO_SSID_AVAIL;
+    run(2000);
+    check(simWifi.connects.size() == 2 && !portalRoundFailed, "the only saved network not found once: tried again, the round goes on");
+    if (there) {
+      simWifi.status = WL_CONNECTED;
+      run(300);
+      check(homeWifiUp && !portalRoundFailed, "and it joins when the second look finds it");
+    } else {
+      run(3000);
+      check(simWifi.connects.size() == 2 && portalRoundFailed && !homeWifiUp, "not found twice: the round is over, no endless tries");
+    }
+  }
+
   // ---- a firmware upload in flight: web.handleClient() and ElegantOTA.loop() must keep
   // running - the upload is a separate POST /ota/upload after /ota/start, and honda.15's
   // early return starved it (the update hung). The link-lost watchdog must also stand down.
@@ -1293,6 +1318,26 @@ int main() {
   ElegantOTA.request();
   check(ElegantOTA.request() && homeOtaRunning, "a retry straight after a dropped upload is accepted");
   Update.abort(); homeOtaRunning = false; drawHome();
+
+  // the phone vanishes mid-upload: the connection has to notice by itself, because the web
+  // server waits for the next piece for as long as it looks open
+  {
+    auto opt = [](int level, int o) { return simSockOpts.count({level, o}) ? simSockOpts[{level, o}] : -1; };
+    for (int up = 0; up < 2; up++) {
+      simSockOpts.clear();
+      ElegantOTA.request();
+      ElegantOTA.progress(1000, 0);
+      int idle = opt(IPPROTO_TCP, TCP_KEEPIDLE), every = opt(IPPROTO_TCP, TCP_KEEPINTVL), tries = opt(IPPROTO_TCP, TCP_KEEPCNT);
+      int secs = idle + every * tries;
+      check(opt(SOL_SOCKET, SO_KEEPALIVE) == 1 && idle > 0 && every > 0 && tries > 1 && secs >= 20 && secs <= 45,
+            std::string(up ? "the next upload's" : "an upload's") + " connection is set to give up on a vanished phone (" + std::to_string(secs) + " s)");
+      simSockOpts.clear();
+      ElegantOTA.progress(2000, 0);
+      check(simSockOpts.empty(), "the connection check is set up once per upload");
+      Update.abort(); homeOtaRunning = false;
+    }
+    drawHome();
+  }
 
   // ---- the escape hatch: VEHICLE answers even while the setup AP is up, so a half-finished
   // phone setup can never trap the CYD; WIFI stays ignored while the AP is up.
@@ -2021,7 +2066,7 @@ int main() {
     // R4: the power fails after any number of writes during the merge: the next start still
     // ends with one P0420 under the VIN, its dates, and nothing left under ELEM.
     bool whole = true; int cuts = 0;
-    for (int cut = 0; cut < 12; cut++) {
+    for (int cut = 0; cut < 16; cut++) {
       freshCar();
       vin = car.vin.c_str(); profile = &PROF_ELEMENT; vehTag = vin.substring(9);
       prefs.putUShort(("dv_" + vehTag).c_str(), 4);
@@ -2044,12 +2089,74 @@ int main() {
       DriveDate got[DD_MAX];
       int ng = ddLoad(vehTag, got);
       bool good = histCount == 1 && vehTag == hist[0].veh && hist[0].firstDrive == 5 && hist[0].lastDrive == 6 && hist[0].drives == 2 &&
-                  ddFind(got, ng, 5) == 100 && ddFind(got, ng, 6) == 200 && prefs.getUShort(("dv_" + vehTag).c_str(), 0) >= 6 &&
+                  ddFind(got, ng, 5) == 100 && ddFind(got, ng, 6) == 200 && prefs.getUShort(("dv_" + vehTag).c_str(), 0) == 6 &&
+                  ng == 2 && !prefs.getBytesLength(("mb_" + vehTag).c_str()) &&
                   !prefs.getBytesLength("dv_ELEM") && !prefs.getBytesLength("dd_ELEM") && !prefs.getBytesLength("vn_ELEM");
       if (!good) ::printf("      cut after %d writes: %d entries, veh %s, first %u, last %u, dv %u\n", cut, histCount, hist[0].veh, hist[0].firstDrive, hist[0].lastDrive, prefs.getUShort(("dv_" + vehTag).c_str(), 0));
       whole &= good;
     }
     check(whole && cuts >= 6, "losing power at any point of the merge loses nothing (" + std::to_string(cuts) + " cut points) (R4)");
+  }
+  {
+    // R4b: as R4, but the start after the power cut has no VIN and files a new code under ELEM
+    // first. Whatever the cut left behind, that code lands on the one drive after the others.
+    bool whole = true;
+    for (int cut = 0; cut < 16; cut++) {
+      freshCar();
+      vin = car.vin.c_str(); profile = &PROF_ELEMENT; vehTag = vin.substring(9);
+      prefs.putUShort(("dv_" + vehTag).c_str(), 4);
+      prefs.putUShort("dv_ELEM", 2);
+      DriveDate d1[2] = {{1, 100}, {2, 200}};
+      ddSave("ELEM", d1, 2);
+      histCount = 1;
+      memset(&hist[0], 0, sizeof(hist[0]));
+      strlcpy(hist[0].code, "P0420", 6); strlcpy(hist[0].veh, "ELEM", 9);
+      hist[0].firstDrive = 1; hist[0].lastDrive = 2; hist[0].drives = 2; hist[0].flags = HF_STORED;
+      histSave();
+      simNvsLeft = cut;
+      histAdoptNoVin();
+      simNvsLeft = -1;
+      histLoad();  // power back, no VIN this time: one more drive under ELEM, with a new code
+      uint16_t d = prefs.getUShort("dv_ELEM", 0) + 1;
+      prefs.putUShort("dv_ELEM", d);
+      HistEntry &e = hist[histCount++];
+      memset(&e, 0, sizeof(e));
+      strlcpy(e.code, "P0300", 6); strlcpy(e.veh, "ELEM", 9);
+      e.firstDrive = e.lastDrive = d; e.drives = 1; e.flags = HF_STORED;
+      histSave();
+      histLoad();
+      histAdoptNoVin();  // and then a start with the VIN
+      histLoad();
+      int i420 = -1, i300 = -1;
+      for (int i = 0; i < histCount; i++) {
+        if (!strcmp(hist[i].code, "P0420")) i420 = i;
+        if (!strcmp(hist[i].code, "P0300")) i300 = i;
+      }
+      DriveDate got[DD_MAX];
+      int ng = ddLoad(vehTag, got);
+      bool good = histCount == 2 && i420 >= 0 && i300 >= 0 && vehTag == hist[i420].veh && vehTag == hist[i300].veh &&
+                  hist[i420].firstDrive == 5 && hist[i420].lastDrive == 6 && hist[i420].drives == 2 && hist[i300].firstDrive == 7 &&
+                  ng == 2 && ddFind(got, ng, 5) == 100 && ddFind(got, ng, 6) == 200 &&
+                  prefs.getUShort(("dv_" + vehTag).c_str(), 0) == 7 && !prefs.getBytesLength("dv_ELEM") &&
+                  !prefs.getBytesLength(("mb_" + vehTag).c_str());
+      if (!good) ::printf("      cut after %d writes: %d entries, %d dates, dv %u\n", cut, histCount, ng, prefs.getUShort(("dv_" + vehTag).c_str(), 0));
+      whole &= good;
+    }
+    check(whole, "a start without the VIN between the power cut and the rest of the merge: two old drives and a new one, each counted once (R4b)");
+  }
+  {
+    // R4c: a mark left behind by a move that honda.20 finished after a rollback. Many drives
+    // later it must not pull the counter back.
+    freshCar();
+    vin = car.vin.c_str(); profile = &PROF_ELEMENT; vehTag = vin.substring(9);
+    MergeMark old = {4, 2};
+    prefs.putBytes(("mb_" + vehTag).c_str(), &old, sizeof(old));
+    prefs.putUShort(("dv_" + vehTag).c_str(), 50);
+    prefs.putUShort("dv_ELEM", 2);
+    histCount = 0;
+    histAdoptNoVin();
+    check(prefs.getUShort(("dv_" + vehTag).c_str(), 0) == 52 && !prefs.getBytesLength(("mb_" + vehTag).c_str()),
+          "a leftover merge mark does not turn the drive counter back (R4c)");
   }
   {
     // R5: one reply lost during the setup (cranking).
@@ -2421,6 +2528,51 @@ int main() {
   uint32_t dt = millis() - t0;
   check(state == ST_RUN && dt < 1500, "a fresh session asks instead of waiting for a lost reply (K)");
   run(2000);
+
+  // ---- honda.21: a module that is busy when the codes are read (P_rep = one reply with the
+  // answers of two modules; after P_n of them the car answers normally)
+  {
+    auto start = [](std::vector<int> stored, std::vector<int> pending) {
+      freshCar();
+      car.stored.assign(stored.begin(), stored.end());
+      car.pending.assign(pending.begin(), pending.end());
+      boot();
+    };
+    start({0x0133, 0x0420}, {});
+    P_cmd = "03"; P_rep = "7F0321\r43010133\r"; P_n = 1;
+    readCodes();
+    check(P_n == 0 && dtcCount == 2 && !codesShort && dtcRepeats == 0, "a module that was busy is asked again: both codes, a complete read");
+    start({0x0133, 0x0420}, {});
+    car.stored = {0x0420};
+    P_cmd = "03"; P_rep = "7F0321\r43010133\r"; P_n = 1;
+    readCodes();
+    check(dtcCount == 2, "a code only the first answer had stays on the list");
+    start({0x0420}, {});
+    check(histCount == 1, "P0420 is in the history before the busy test");
+    car.stored.clear();
+    P_cmd = "03"; P_rep = "7F0321\r4300\r"; P_n = 9;
+    tft.texts.clear(); readCodes();
+    bool gone = false;
+    for (int i = 0; i < histCount; i++) gone |= (hist[i].flags & HF_GONE) != 0;
+    check(P_n == 6 && histCount == 1 && !gone && !sees("No trouble codes") && sees("Stored codes not fully read. Try engine on."),
+          "a module that stays busy: asked three times, the read is incomplete, nothing is marked gone");
+    P_n = 0;
+    start({0x0420}, {});
+    car.badMon = true;
+    P_cmd = "03"; P_rep = "7F0378\r4300\r"; P_n = 1;
+    readCodes();
+    check(dtcCount == 1 && !codesShort, "\"response pending\" hidden by another module's empty list: a second look finds the code");
+    start({0x0420}, {});
+    P_cmd = "03"; P_rep = "7F0378\r43010420\r"; P_n = 9;
+    readCodes();
+    check(P_n == 7 && dtcCount == 1 && !codesShort && dtcRepeats == 0, "\"response pending\" and then the list, every time: one extra look, then it counts as complete");
+    P_n = 0;
+    start({}, {0x0420});
+    P_cmd = "07"; P_rep = "7F0721\r4700\r"; P_n = 1;
+    readCodes();
+    check(P_n == 0 && dtcCount == 1 && dtcs[0].pending && !codesShort, "a busy module's pending code is asked for again too");
+    freshCar();
+  }
 
   check(tft.offScreen == 0, "no text runs off the screen" + (tft.offScreen ? " (last: " + tft.offText + ")" : std::string()));
   ::printf("\n%d passed, %d failed\n", passed, failed);

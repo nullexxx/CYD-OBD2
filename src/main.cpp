@@ -41,8 +41,9 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 #include "cars.h"
+#include <lwip/sockets.h>
 
-#define FW_VERSION "0.5.8-honda.20"
+#define FW_VERSION "0.5.8-honda.21"
 #define HOSTNAME "honda-obd"  // http://honda-obd.local in home mode
 
 // Response timeout sent as "AT ST hh" after connecting; hh counts units of 4 ms (30 = 120 ms).
@@ -1499,6 +1500,12 @@ static void histAdoptMisreadVin() {
   Serial.printf("History moved from misread VIN tag %s to %s\n", bad.c_str(), vehTag.c_str());
 }
 
+// NVS key "mb_<tag>", there only while histAdoptNoVin is at work: where the move started. A start
+// that has to finish it after a power cut then uses the same offset, so nothing counts twice.
+struct MergeMark {
+  uint16_t base, n;
+};
+
 // Codes saved before the VIN could be read are filed under the profile's name. Once the
 // VIN is read, move them to it: the drives they were counted on become drives of the
 // VIN's own counter (offset by however many the VIN already had), entries for the same
@@ -1511,7 +1518,21 @@ static void histAdoptNoVin() {
   String oldKey = "dv_" + oldTag, newKey = "dv_" + vehTag;
   uint16_t base = prefs.getUShort(newKey.c_str(), 0);
   uint16_t n = prefs.getUShort(oldKey.c_str(), 0);
-  if (!n) return;
+  String markKey = "mb_" + vehTag;
+  MergeMark mk = {base, n};
+  bool marked = prefs.getBytesLength(markKey.c_str()) == sizeof(mk);
+  if (!n) {
+    if (marked) prefs.remove(markKey.c_str());  // the power went right after the last step
+    return;
+  }
+  if (marked) prefs.getBytes(markKey.c_str(), &mk, sizeof(mk));
+  // A leftover mark (of a move that an older firmware finished after a rollback, say) does not
+  // count: the VIN's counter is then past where that move could have put it.
+  if (marked && n >= mk.n && base >= mk.base && base <= (unsigned)mk.base + n) base = mk.base;
+  else {
+    mk = {base, n};
+    prefs.putBytes(markKey.c_str(), &mk, sizeof(mk));
+  }
   for (int i = 0; i < histCount;) {
     if (strcmp(hist[i].veh, oldTag.c_str()) != 0) {
       i++;
@@ -1551,15 +1572,20 @@ static void histAdoptNoVin() {
       i++;
     }
   }
-  // Saved in this order so that losing power in between loses nothing: until the new drive
-  // count is written, the next start does the rest again with the same offset.
+  // Saved in this order so that losing power in between loses nothing: the next start does
+  // the rest again, with the offset from the mark.
   histSave();
   // Drive dates follow: the no-VIN tag's drives become base+1..base+n of the VIN's. The
   // two lists do not overlap (the offset puts them past the VIN's own); over DD_MAX in
   // total, the newest drives are the ones kept.
   DriveDate a[DD_MAX], b[DD_MAX];
   int na = ddLoad(vehTag, a), nb = ddLoad(oldTag, b);
-  for (int t = 0; t < nb; t++) b[t].drive = clampDrive((unsigned)b[t].drive + base);
+  int nNew = 0;
+  for (int t = 0; t < nb; t++) {
+    b[t].drive = clampDrive((unsigned)b[t].drive + base);
+    if (ddFind(a, na, b[t].drive) < 0) b[nNew++] = b[t];  // (already moved before a power cut: skip)
+  }
+  nb = nNew;
   int iA = 0, iB = 0, out = 0;
   int skip = na + nb > DD_MAX ? na + nb - DD_MAX : 0;
   while ((iA < na || iB < nb) && out < DD_MAX) {
@@ -1576,7 +1602,8 @@ static void histAdoptNoVin() {
   prefs.remove(("dd_" + oldTag).c_str());
   prefs.putUShort(newKey.c_str(), clampDrive((unsigned)base + n));
   prefs.remove(("vn_" + oldTag).c_str());
-  prefs.remove(oldKey.c_str());  // last: while it is there, the next start finishes the job
+  prefs.remove(oldKey.c_str());  // while it is there, the next start finishes the job
+  prefs.remove(markKey.c_str());
   Serial.printf("History moved from no-VIN tag %s to %s (drives offset by %u)\n", oldTag.c_str(), vehTag.c_str(), base);
 }
 
@@ -1866,13 +1893,15 @@ static int longReply(const char *request, uint8_t target, uint8_t *out, int maxO
 // Mode 03 / 07 reply.
 //   J1850 / ISO: 7-byte frames "43 a1 b1 a2 b2 a3 b3", one per 3 codes (and per module), padded with 00 00.
 //   CAN:         "43 <count> a1 b1 ...", one block per module.
-// A module may also answer "7F 03 xx", alone or between the lists of the others: xx = 78 means
-// "busy, the list follows", anything else means that module has no list to give.
+// A module may also answer "7F 03 xx", alone or between the lists of the others: 78 = "busy,
+// the list follows", 21 = "busy, ask again", anything else = that module has no list to give.
 struct DtcParse {
   int missing = 0;     // announced codes that are not in the reply (cut short by the adapter)
   int repeats = 0;     // codes that were on the list already
   bool heard = false;  // at least one list came
   bool owed = false;   // a module said "busy" and no list came after that
+  bool busy = false;   // a module said "busy, ask again" (7F 03 21): its codes are not in this reply
+  bool again = false;  // busy, or "response pending" (78): another module's list may have hidden that one's
 };
 static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending);
 
@@ -1881,11 +1910,12 @@ static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending
 // (a stored code missing from a short list would otherwise be marked "Gone" in the history).
 // A reply that is not a code list at all (7F 07 78 "response pending", or garbage) counts
 // as nothing came through, for the same reason.
-static bool parseDtcReply(const char *payload, uint8_t svc, bool pending) {
+static bool parseDtcReply(const char *payload, uint8_t svc, bool pending, bool *again = nullptr) {
   uint8_t b[128];
   int n0 = payloadBytes(payload, b, sizeof(b));
   if (n0 < 2) return false;
   DtcParse r = parseDtcBytes(b, n0, svc, pending);
+  if (again) *again = r.again;
   if (!pending) dtcRepeats = r.repeats;
   int missing = r.missing;
   if (missing) {
@@ -1893,7 +1923,7 @@ static bool parseDtcReply(const char *payload, uint8_t svc, bool pending) {
     if (n < 2 || b[0] != svc) return false;  // the by-hand read brought nothing: still incomplete
     missing = parseDtcBytes(b, n, svc, pending).missing;  // the whole list again: dedup keeps it honest
   }
-  return r.heard && !r.owed && missing == 0;
+  return r.heard && !r.owed && !r.busy && missing == 0;
 }
 
 static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending) {
@@ -1901,7 +1931,8 @@ static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending
   int i = 0;
   while (i < n) {
     if (b[i] == 0x7F && i + 2 < n && b[i + 1] == svc - 0x40) {
-      if (b[i + 2] == 0x78) r.owed = true;
+      if (b[i + 2] == 0x78) r.owed = r.again = true;
+      if (b[i + 2] == 0x21) r.busy = r.again = true;
       i += 3;
       continue;
     }
@@ -1920,6 +1951,36 @@ static DtcParse parseDtcBytes(const uint8_t *b, int n, uint8_t svc, bool pending
     }
   }
   return r;
+}
+
+// Sends 03 / 07 and reads the list. A module that was busy is asked again, at most twice; if it
+// stays busy the list counts as incomplete. "Response pending" followed by a list is normally that
+// module's own list, but with several modules it can be another one's: one more look settles it.
+// Returns the adapter's status; whole = the list is complete (only set when that is ELM_SUCCESS).
+static int8_t readDtcList(const char *cmd, uint8_t svc, bool pending, bool &whole) {
+  const int start = dtcCount;
+  Dtc seen[sizeof(dtcs) / sizeof(dtcs[0])];
+  int8_t s = ELM_NO_DATA;
+  for (int i = 0; i < 3; i++) {
+    if (i) delay(300);
+    int8_t r = elm.sendCommand_Blocking(cmd);
+    Serial.printf("%s -> %d '%s'\n", cmd, r, elm.payload);
+    if (i && r != ELM_SUCCESS) break;  // no better answer: the one before stands as it was
+    s = r;
+    if (s != ELM_SUCCESS) break;
+    int nSeen = dtcCount - start;
+    memcpy(seen, dtcs + start, nSeen * sizeof(Dtc));
+    dtcCount = start;  // parsed afresh, so a code is not taken for one that two modules have
+    bool again = false;
+    whole = parseDtcReply(elm.payload, svc, pending, &again);
+    for (int k = 0; k < nSeen; k++) {  // a code only the earlier answer had was still reported
+      bool have = false;
+      for (int j = 0; j < dtcCount && !have; j++) have = strcmp(dtcs[j].code, seen[k].code) == 0;
+      if (!have && dtcCount < (int)(sizeof(dtcs) / sizeof(dtcs[0]))) dtcs[dtcCount++] = seen[k];
+    }
+    if (!again || (whole && i)) break;
+  }
+  return s;
 }
 
 // GM CAN trucks (6L80 etc.): Mode 22 PID 1940 from the transmission module at CAN id 7E2,
@@ -2346,19 +2407,15 @@ static void readCodes(bool show = true) {
   }
 
   if (!codesError) {
-    s = elm.sendCommand_Blocking("03");
-    Serial.printf("03 -> %d '%s'\n", s, elm.payload);
-    if (s == ELM_SUCCESS) storedReadOk = parseDtcReply(elm.payload, 0x43, false);
-    else if (s != ELM_NO_DATA) codesError = true;
+    s = readDtcList("03", 0x43, false, storedReadOk);
+    if (s != ELM_SUCCESS && s != ELM_NO_DATA) codesError = true;
     // Silence means "no codes" only from a car that is answering: with the key just off,
     // everything comes back NO DATA.
-    else if (milState < 0) storedReadOk = false;
+    if (s == ELM_NO_DATA && milState < 0) storedReadOk = false;
 
-    s = elm.sendCommand_Blocking("07");
-    Serial.printf("07 -> %d '%s'\n", s, elm.payload);
-    pendingReadOk = s == ELM_NO_DATA;  // nothing pending: complete by definition
+    s = readDtcList("07", 0x47, true, pendingReadOk);
+    if (s != ELM_SUCCESS) pendingReadOk = s == ELM_NO_DATA;  // nothing pending: complete by definition
     if (s == ELM_SUCCESS) {
-      pendingReadOk = parseDtcReply(elm.payload, 0x47, true);
       if (!pendingReadOk) {
         codesShort = true;  // so the page can't say "No trouble codes"
         codesNote = "Pending list cut short. Try engine running.";
@@ -3594,6 +3651,7 @@ static WebServer portalWeb(80);  // the setup form alone: it is the only listene
 static bool homeWifiUp = false;
 static bool homeOtaRunning = false;
 static uint32_t homeOtaAt = 0;      // last sign of life from the update in flight
+static bool homeOtaGuarded = false;  // this upload's connection is being checked, see homeGuardUpload
 static const uint32_t HOME_OTA_IDLE_MS = 30000;   // an update silent for this long was interrupted
 static const uint32_t HOME_IDLE_MS = 180000;      // no WiFi, no phone, no taps: back to the vehicle
 static bool rollbackArmed = false;  // the rollback question is up (ROLL BACK / CANCEL drawn)
@@ -3629,6 +3687,7 @@ static int portalScanLeft = 0;        // empty-scan retries still allowed
 static bool portalScanDone = false;   // the AP's scan has been drained into the form's list
 static String portalStatus;           // one line of progress for the screen
 static uint8_t portalCand = 0;        // saved network being tried (0 = none)
+static bool portalAgain = false;      // that network was not found once already: this is its second look
 static uint8_t portalRoundN = 0;      // saved-network turns left in this round (0 = round over)
 static uint32_t portalTryAt = 0;      // when the current attempt started
 static uint32_t portalNoNetSince = 0; // when the idle clock started (0 = not running), see homeIdleCheck
@@ -4148,6 +4207,7 @@ static void portalStartSavedScan() {
 // left in this round; portalCand 0 means "nothing in flight".
 static void portalTryNextSaved() {
   portalCand = 0;
+  portalAgain = false;
   portalTryAt = millis();
   if (!portalSavedN || !portalRoundN) {
     portalRounds = false;
@@ -4370,6 +4430,20 @@ static void handleRollback() {
   ESP.restart();
 }
 
+// The web server waits for the next piece of an upload inside handleClient(), without a time limit,
+// for as long as the connection looks open - and a phone that just vanishes never closes it. So let
+// the network stack check: after 10 s of silence it asks every 5 s, and after 4 tries without an
+// answer it drops the connection. The wait ends and homeLoop() closes the update. A phone that is
+// only slow answers, and is left alone.
+static void homeGuardUpload() {
+  WiFiClient c = web.client();
+  int on = 1, idle = 10, every = 5, tries = 4;
+  c.setSocketOption(SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+  c.setSocketOption(IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+  c.setSocketOption(IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+  c.setSocketOption(IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
+}
+
 static void homeStartServices() {
   // Two servers, one port, one listener at a time. `web` carries the dashboard, the
   // rollback page and ElegantOTA's /update; `portalWeb` carries the setup form alone
@@ -4388,10 +4462,15 @@ static void homeStartServices() {
     if (Update.isRunning()) Update.abort();
     rollbackArmed = false;  // an update starting answers any open rollback question
     homeOtaRunning = true;
+    homeOtaGuarded = false;
     homeOtaAt = millis();
     showMessage("Updating firmware", "Receiving over WiFi...", "Don't unplug the CYD.");
   });
-  ElegantOTA.onProgress([](size_t, size_t) { homeOtaAt = millis(); });
+  ElegantOTA.onProgress([](size_t, size_t) {
+    homeOtaAt = millis();
+    if (!homeOtaGuarded) homeGuardUpload();
+    homeOtaGuarded = true;
+  });
   ElegantOTA.onEnd([](bool ok) {
     homeOtaRunning = false;
     if (ok) showMessage("Update done", "Restarting...", "", C_GOOD);
@@ -4508,6 +4587,13 @@ static void homeLoop() {
       unsigned long elapsed = millis() - portalTryAt;
       bool definite = elapsed > PORTAL_FAIL_FAST_MS && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
       if (definite || elapsed > PORTAL_CONNECT_TIMEOUT_MS) {
+        if (definite && st == WL_NO_SSID_AVAIL && !portalAgain) {
+          // One look at the air can miss a network that is there: "not found" counts the second time.
+          portalResetRadio();
+          portalTryNextSaved();  // still at the front of the list
+          portalAgain = true;
+          return;
+        }
         Serial.printf("\"%s\" failed, next saved network\n", portalSavedSsid[0].c_str());
         portalResetRadio();
         portalNextSaved();

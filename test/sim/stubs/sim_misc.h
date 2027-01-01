@@ -95,6 +95,10 @@ struct WiFiClass {
 extern WiFiClass WiFi;
 
 enum { HTTP_GET = 0, HTTP_POST = 1, HTTP_ANY = 2 };
+inline std::map<std::pair<int, int>, int> simSockOpts;  // {level, option} -> value, set on an upload connection
+struct WiFiClient {
+  int setSocketOption(int level, int option, const void *v, size_t) { simSockOpts[{level, option}] = *(const int *)v; return 0; }
+};
 struct WebServer {
   String body;
   int method = HTTP_GET;
@@ -106,6 +110,7 @@ struct WebServer {
   std::map<std::string, String> args;
   std::vector<std::pair<std::string, std::function<void()>>> routes;  // for the tests to drive
   WebServer(int) {}
+  WiFiClient client() { return WiFiClient(); }
   void on(const char *u, std::function<void()> fn) { routes.push_back({u, fn}); }
   void on(const char *u, int, std::function<void()> fn) { routes.push_back({u, fn}); }
   void onNotFound(std::function<void()> fn) { notFound = fn; }

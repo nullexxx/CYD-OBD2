@@ -5,7 +5,7 @@ Element SC (5-speed manual)** and a **2009 Honda Accord (automatic)**. OBD-II ga
 2.8" "Cheap Yellow Display" (ESP32-2432S028R), talking to a **Bluetooth Classic ELM327** adapter. It reads the VIN and
 sets itself up for the car it is plugged into.
 
-> **Status (v0.5.8-honda.20):** in use in a real 2007 Element (CAN 29 bit, 500k) on a `cyd2usb` board, with cheap
+> **Status (tested with v0.5.8-honda.20):** in use in a real 2007 Element (CAN 29 bit, 500k) on a `cyd2usb` board, with cheap
 > ELM327 clones. Confirmed there: setup by itself from the VIN, live values (~12 readings/s), gear, MPG, range,
 > readiness monitors, a code read with no codes stored, and home WiFi with the web page.
 > Not confirmed on hardware yet: the Accord, reading and clearing actual trouble codes, the phone setup hotspot, and
@@ -163,7 +163,7 @@ Bring the CYD into the house to read its saved code history on your phone or com
   dongle-connected — it only comes up in home mode.
 - **Web page:** `http://honda-obd.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Drive dates:** the CYD has no clock, so each vehicle's card has a **Date a drive** form: pick the drive number from the dropdown and its date from the calendar. Dates then show next to the drive numbers (first/last seen, cleared/gone) and in the JSON (`firstDate`, `lastDate`, `endedDate`). An empty date removes it.
-- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload the `Honda-OBD-<build>-firmware.bin` for your board (see [Install](#install); the app only, not a `*-factory.bin`). Settings and history are kept. An interrupted upload leaves the old firmware installed; you can try again right away (if the screen has frozen, power-cycle the CYD first). **Previous firmware** on the web page (`/rollback`) — or the home screen's **PREVIOUS** button, which asks ROLL BACK / CANCEL — boots the other OTA slot, so a bad update can be undone from a phone, or from the screen itself when the WiFi is the broken part. The web pages are not offered while the setup hotspot is up; the on-screen **PREVIOUS** button still is.
+- **Firmware updates over WiFi:** `http://honda-obd.local/update` (ElegantOTA). Upload the `Honda-OBD-<build>-firmware.bin` for your board (see [Install](#install); the app only, not a `*-factory.bin`). Settings and history are kept. An interrupted upload leaves the old firmware installed: after about 30 seconds the CYD says so, and you can try again (should the screen stay frozen, power-cycle it first). **Previous firmware** on the web page (`/rollback`) — or the home screen's **PREVIOUS** button, which asks ROLL BACK / CANCEL — boots the other OTA slot, so a bad update can be undone from a phone, or from the screen itself when the WiFi is the broken part. The web pages are not offered while the setup hotspot is up; the on-screen **PREVIOUS** button still is.
 - **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If WiFi never joins, the home
   screen waits and **WIFI** opens the setup page; after 3 minutes with no WiFi, no tap and no phone on the setup page, the CYD
   restarts into vehicle mode on its own and tries the vehicle again.
